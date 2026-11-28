@@ -34,6 +34,7 @@ TAP = os.environ.get("STEPBACK_TAP", "sbtap0")
 HOST_IP = "172.16.0.1"
 GUEST_IP = "172.16.0.2"
 GUEST_MAC = "06:00:AC:10:00:02"
+PRE_FLUSH = os.environ.get("STEPBACK_PRE_FLUSH", "1") != "0"
 
 
 def now_ms():
@@ -46,6 +47,24 @@ def reflink(src, dst):
     with open(src, "rb") as s, open(tmp, "wb") as d:
         fcntl.ioctl(d.fileno(), FICLONE, s.fileno())
     os.replace(tmp, dst)
+
+
+CAP_CGROUP = "/sys/fs/cgroup/stepback"
+
+
+def wrap_cache_cap(cmd, cap_mb):
+    """Run cmd inside a guest cgroup with memory.high = cap_mb.
+
+    A diff snapshot holds every guest page written since the last step, and
+    page-cache churn (package downloads, big writes, even big reads) is most
+    of that. Under a memory.high limit the kernel keeps recycling the same
+    frames, so the dirty set stays near the cap instead of filling the guest.
+    The limit also applies to anonymous memory (memory.high throttles, it does
+    not kill), so very memory-hungry commands get slower.
+    """
+    prefix = (f"mkdir -p {CAP_CGROUP} 2>/dev/null; echo {cap_mb}M > {CAP_CGROUP}/memory.high 2>/dev/null; "
+              f"echo $$ > {CAP_CGROUP}/cgroup.procs 2>/dev/null")
+    return prefix + "\n" + cmd
 
 
 def _live_fc(pidfile):
@@ -87,6 +106,8 @@ class Step:
     epoch_dirty_bytes: int = 0
     epoch_stop_max_ms: float = 0.0
     epoch_stop_total_ms: float = 0.0
+    cache_cap_mb: int = 0
+    pre_flush_ms: float = 0.0  # host fdatasync of the live disk before pausing (guest still running)
     snapshot_type: str = "Diff"
 
 
@@ -178,19 +199,30 @@ class Session:
                 if subprocess.run(["iptables", "-t", "nat", "-C", *rule], capture_output=True).returncode != 0:
                     subprocess.run(["iptables", "-t", "nat", "-A", *rule], capture_output=True)
                 subprocess.run(["iptables", "-P", "FORWARD", "ACCEPT"], capture_output=True)
-                # counting rule: bytes the guest sends to the outside world (SSH to the host is not forwarded)
-                count = ["FORWARD", "-i", TAP, "-m", "comment", "--comment", "stepback-egress", "-j", "ACCEPT"]
-                if subprocess.run(["iptables", "-C", *count], capture_output=True).returncode != 0:
-                    subprocess.run(["iptables", "-I", *count], capture_output=True)
         except OSError:
             pass
+        # Counting rule for bytes the guest sends to the outside world (SSH to the
+        # host is not forwarded). It lives in its own nftables table, because tools
+        # such as kube-router rewrite the iptables FORWARD chain and reset counters.
+        if subprocess.run(["nft", "list", "table", "ip", "stepback"], capture_output=True).returncode != 0:
+            subprocess.run(["nft", "-f", "-"], capture_output=True, text=True, input=(
+                "table ip stepback {\n"
+                "  chain sbfwd {\n"
+                "    type filter hook forward priority -5; policy accept;\n"
+                f"    iifname \"{TAP}\" counter comment \"egress\"\n"
+                "  }\n"
+                "}\n"))
 
     def egress_bytes(self):
         """Total bytes forwarded from the guest to non-host destinations, or -1 if unknown."""
-        r = subprocess.run(["iptables", "-L", "FORWARD", "-v", "-x", "-n"], capture_output=True, text=True)
-        for line in r.stdout.splitlines():
-            if "stepback-egress" in line:
-                return int(line.split()[1])
+        r = subprocess.run(["nft", "-j", "list", "chain", "ip", "stepback", "sbfwd"], capture_output=True, text=True)
+        try:
+            for item in json.loads(r.stdout)["nftables"]:
+                for expr in item.get("rule", {}).get("expr", []):
+                    if "counter" in expr:
+                        return int(expr["counter"]["bytes"])
+        except (ValueError, KeyError):
+            pass
         return -1
 
     def _other_running(self):
@@ -311,7 +343,7 @@ class Session:
         return path, now_ms() - t0
 
     def checkpoint(self, cmd, exit_code=None, output_tail="", exec_ms=0.0, snapshot_type="Diff", egress_bytes=0,
-                   epoch_diffs=(), epoch_stops=()):
+                   epoch_diffs=(), epoch_stops=(), cache_cap_mb=0):
         sid = self.state.next_id
         parent = self.state.head
         d = self.step_dir(sid)
@@ -320,6 +352,17 @@ class Session:
         mem = os.path.join(d, "mem")
         mem_out = mem if snapshot_type == "Full" else os.path.join(d, "mem.diff")
         disk = os.path.join(d, "disk.ext4")
+
+        # snapshot/create always fsyncs the block device file. Flush it now, while
+        # the guest still runs, so that fsync only has the last few writes left.
+        tp = now_ms()
+        if PRE_FLUSH:
+            fd = os.open(self.live_disk, os.O_RDONLY)
+            try:
+                os.fdatasync(fd)
+            finally:
+                os.close(fd)
+        pre_flush_ms = now_ms() - tp
 
         t0 = now_ms()
         self.api.pause()
@@ -333,6 +376,7 @@ class Session:
 
         st = Step(id=sid, parent=parent, cmd=cmd, exit_code=exit_code, output_tail=output_tail,
                   created_at=time.time(), exec_ms=exec_ms, snapshot_type=snapshot_type, egress_bytes=egress_bytes,
+                  cache_cap_mb=cache_cap_mb, pre_flush_ms=pre_flush_ms,
                   pause_ms=t1 - t0, snap_ms=t2 - t1, disk_ms=t3 - t2, resume_ms=t4 - t3, stopped_ms=t4 - t0)
 
         # ---- off the guest's critical path ----
@@ -371,15 +415,16 @@ class Session:
         self.save()
         return st
 
-    def exec(self, cmd, timeout=None, epoch_ms=0):
+    def exec(self, cmd, timeout=None, epoch_ms=0, cache_cap_mb=0):
         if self.state.head is None:
             raise RuntimeError("no session; run `start` first")
         if self.fc_pid() is None:
             raise RuntimeError("VM is not running; run `goto <step>` to restore one")
+        guest_cmd = wrap_cache_cap(cmd, cache_cap_mb) if cache_cap_mb > 0 else cmd
         eg0 = self.egress_bytes()
         epoch_diffs, epoch_stops = [], []
         t0 = now_ms()
-        proc = subprocess.Popen(self.ssh_argv(cmd), stdin=subprocess.DEVNULL,
+        proc = subprocess.Popen(self.ssh_argv(guest_cmd), stdin=subprocess.DEVNULL,
                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
         result = {}
         reader = threading.Thread(target=lambda: result.update(out=proc.communicate()[0]), daemon=True)
@@ -407,8 +452,8 @@ class Session:
         exec_ms = now_ms() - t0
         eg1 = self.egress_bytes()
         st = self.checkpoint(cmd, exit_code=rc, output_tail=out[-2000:], exec_ms=exec_ms,
-                             egress_bytes=eg1 - eg0 if eg0 >= 0 and eg1 >= 0 else -1,
-                             epoch_diffs=epoch_diffs, epoch_stops=epoch_stops)
+                             egress_bytes=eg1 - eg0 if 0 <= eg0 <= eg1 else -1,
+                             epoch_diffs=epoch_diffs, epoch_stops=epoch_stops, cache_cap_mb=cache_cap_mb)
         return st, out
 
     def goto(self, sid):
@@ -447,7 +492,7 @@ class Session:
         if head is None:
             return []
         keep = set(self.ancestors(target))
-        return [i for i in self.ancestors(head) if i not in keep and self.step(i).egress_bytes > 0]
+        return [i for i in self.ancestors(head) if i not in keep and self.step(i).egress_bytes != 0]  # -1 = unknown, assume it did
 
     def undo(self):
         cur = self.step(self.state.head)

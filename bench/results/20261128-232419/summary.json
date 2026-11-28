@@ -1,0 +1,112 @@
+{
+ "heavysize": [
+  {
+   "mem_mib": 256,
+   "workload": "apt-gcc",
+   "rep": 0,
+   "rc": 0,
+   "exec_s": 39.61,
+   "dirty_mib": 207.7,
+   "stop_ms": 349.5
+  },
+  {
+   "mem_mib": 256,
+   "workload": "apt-gcc",
+   "rep": 1,
+   "rc": 0,
+   "exec_s": 43.2,
+   "dirty_mib": 206.3,
+   "stop_ms": 281.4
+  },
+  {
+   "mem_mib": 256,
+   "workload": "dd-write",
+   "rep": 0,
+   "rc": 0,
+   "exec_s": 3.79,
+   "dirty_mib": 142.5,
+   "stop_ms": 165.8
+  },
+  {
+   "mem_mib": 256,
+   "workload": "dd-write",
+   "rep": 1,
+   "rc": 0,
+   "exec_s": 4.53,
+   "dirty_mib": 144.5,
+   "stop_ms": 184.6
+  },
+  {
+   "mem_mib": 512,
+   "workload": "apt-gcc",
+   "rep": 0,
+   "rc": 0,
+   "exec_s": 32.46,
+   "dirty_mib": 379.3,
+   "stop_ms": 464.4
+  },
+  {
+   "mem_mib": 512,
+   "workload": "apt-gcc",
+   "rep": 1,
+   "rc": 0,
+   "exec_s": 31.88,
+   "dirty_mib": 378.8,
+   "stop_ms": 1581.5
+  },
+  {
+   "mem_mib": 512,
+   "workload": "dd-write",
+   "rep": 0,
+   "rc": 0,
+   "exec_s": 5.21,
+   "dirty_mib": 337.8,
+   "stop_ms": 417.9
+  },
+  {
+   "mem_mib": 512,
+   "workload": "dd-write",
+   "rep": 1,
+   "rc": 0,
+   "exec_s": 2.79,
+   "dirty_mib": 328.0,
+   "stop_ms": 475.6
+  },
+  {
+   "mem_mib": 1024,
+   "workload": "apt-gcc",
+   "rep": 0,
+   "rc": 0,
+   "exec_s": 23.65,
+   "dirty_mib": 490.5,
+   "stop_ms": 2463.2
+  },
+  {
+   "mem_mib": 1024,
+   "workload": "apt-gcc",
+   "rep": 1,
+   "rc": 0,
+   "exec_s": 37.09,
+   "dirty_mib": 514.7,
+   "stop_ms": 2724.3
+  },
+  {
+   "mem_mib": 1024,
+   "workload": "dd-write",
+   "rep": 0,
+   "rc": 0,
+   "exec_s": 4.01,
+   "dirty_mib": 329.8,
+   "stop_ms": 701.0
+  },
+  {
+   "mem_mib": 1024,
+   "workload": "dd-write",
+   "rep": 1,
+   "rc": 0,
+   "exec_s": 4.47,
+   "dirty_mib": 328.8,
+   "stop_ms": 1179.8
+  }
+ ]
+}

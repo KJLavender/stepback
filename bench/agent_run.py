@@ -20,7 +20,9 @@ import time
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SB = f"/mnt/{ROOT[0].lower()}/" + ROOT[3:].replace("\\", "/") + "/sb" if ROOT[1] == ":" else os.path.join(ROOT, "sb")
 MODEL = os.environ.get("STEPBACK_AGENT_MODEL", "sonnet")
-OUT = os.path.join(ROOT, "bench", "results", "agent-" + time.strftime("%Y%m%d-%H%M%S") + "-" + MODEL)
+CACHE_CAP = int(os.environ.get("STEPBACK_CACHE_CAP_MB", "0"))  # forwarded into WSL for the MCP server
+OUT = os.path.join(ROOT, "bench", "results", "agent-" + time.strftime("%Y%m%d-%H%M%S") + "-" + MODEL
+                   + (f"-cap{CACHE_CAP}" if CACHE_CAP else ""))
 
 SYSTEM = (
     "You operate a Linux sandbox (Ubuntu 24.04 microVM, you are root, internet works) only through the "
@@ -133,10 +135,15 @@ TASKS = {
         "prompt": "Find out which of the PyPI packages ujson and orjson parses /root/big.json faster on this machine (you will need pip). "
                   "Afterwards the system must be exactly as before you started (no pip, no packages installed) except for a new file "
                   "/root/answer.txt containing just the faster package name. Rolling back with the sandbox tools is allowed.",
-        "verify": "cat /root/answer.txt; echo; (command -v pip3 || python3 -m pip --version 2>/dev/null) && echo PIP_LEFT || echo CLEAN",
-        "expect": "CLEAN",
+        "verify": "grep -qxE '(ujson|orjson)' /root/answer.txt && echo ANSWER_OK; "
+                  "(command -v pip3 || python3 -m pip --version 2>/dev/null) && echo PIP_LEFT || echo CLEAN",
+        "expect": ["ANSWER_OK", "CLEAN"],
     },
 }
+
+
+class UsageLimit(RuntimeError):
+    """The Claude subscription hit its usage limit; later tasks would not run either."""
 
 
 def sb(session, *args, check=True):
@@ -163,7 +170,8 @@ def run_task(name, t):
 
     tools = ["sandbox_exec", "sandbox_undo", "sandbox_goto", "sandbox_log"]
     cfg = {"mcpServers": {"stepback": {"command": "wsl",
-                                       "args": ["-u", "root", "-e", SB, "--session", session, "mcp"]}}}
+                                       "args": ["-u", "root", "-e", "env", f"STEPBACK_CACHE_CAP_MB={CACHE_CAP}",
+                                                SB, "--session", session, "mcp"]}}}
     with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as f:
         json.dump(cfg, f)
         cfg_path = f.name
@@ -181,13 +189,17 @@ def run_task(name, t):
         out = {"result": "agent timeout", "is_error": True}
     wall = time.time() - t0
     os.unlink(cfg_path)
+    if out.get("is_error") and "limit" in str(out.get("result", "")).lower():
+        sb(session, "destroy")
+        raise UsageLimit(str(out.get("result")))
 
     # verify without adding a checkpoint
     if sb(session, "status").stdout.find("vm=running") < 0:
         st = read_state(session)
         sb(session, "goto", str(st["head"]))
     v = sb(session, "peek", t["verify"], check=False)
-    ok = t["expect"] in v.stdout
+    expect = t["expect"] if isinstance(t["expect"], list) else [t["expect"]]
+    ok = all(e in v.stdout for e in expect)
     state = read_state(session)
     sb(session, "destroy")
     return {
@@ -213,7 +225,7 @@ def summarize(runs):
             "dirty_mib_median": round(statistics.median(x["dirty_mem_bytes"] for x in ag) / 2**20, 1) if ag else None,
             "dirty_mib_max": round(max(x["dirty_mem_bytes"] for x in ag) / 2**20, 1) if ag else None,
             "exec_s_median": round(statistics.median(x["exec_ms"] for x in ag) / 1000, 2) if ag else None,
-            "net_steps": sum(1 for x in ag if x.get("egress_bytes", 0) > 0),
+            "net_steps": sum(1 for x in ag if x.get("egress_bytes", 0) != 0),
         })
     return rows, steps
 
@@ -236,6 +248,9 @@ def main():
         print(f"== {n}", flush=True)
         try:
             r = run_task(n, TASKS[n])
+        except UsageLimit as e:
+            print(f"   STOP: usage limit reached ({e}); not running the remaining tasks", flush=True)
+            break
         except Exception as e:  # keep going; record the failure
             print(f"   ERROR {e}", flush=True)
             continue

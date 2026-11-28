@@ -81,6 +81,11 @@ class TreeTest(unittest.TestCase):
         self.assertEqual(s.undone_with_egress(4, 3), [])
         self.assertEqual(s.undone_with_egress(3, 2), [])
 
+    def test_unknown_egress_counts_as_external(self):
+        s = self.make()
+        s.state.steps.append(Step(id=5, parent=4, cmd="c5", egress_bytes=-1))
+        self.assertEqual(s.undone_with_egress(5, 1), [5])
+
 
 class McpProtocolTest(unittest.TestCase):
     def talk(self, *msgs):

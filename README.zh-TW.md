@@ -15,13 +15,15 @@ stepback 是給 AI agent 沙盒用的「上一步」按鈕。agent 在 Firecrack
 - **一致性**：記憶體和磁碟是在同一次暫停裡存的。guest 還沒寫進磁碟的資料仍在 guest 的記憶體裡，所以會跟著記憶體 snapshot 一起存下來，不需要先在 guest 裡跑 sync。
 - **步驟是一棵樹**。倒回 step 3 之後再執行新指令，會長出新的分支，原本的 step 4、5 都還在。
 - **步驟內的 epoch**（選用，`--epoch-ms`）：長時間的指令執行時，每隔固定時間先存一份只含記憶體的 diff。指令結束時，只剩最後一小段時間內改過的頁面要存，所以最後的暫停很短。這是 Remus 那類 checkpoint 系統的 epoch 概念，用在 agent 的單一步驟裡。
-- **對外連線標記**：用 iptables 計數器記錄每一步有沒有往 VM 外面送資料（連到 host 的 SSH 不算）。倒回時如果跨過這種步驟，stepback 會提醒：它在遠端系統做的事沒有被復原。
+- **暫停前先 flush**：Firecracker 在 VM 暫停期間一定會對磁碟檔做 fsync。stepback 會在暫停前、guest 還在跑的時候，先對磁碟檔做一次 `fdatasync`，讓暫停期間的 fsync 幾乎沒事可做。設定 `STEPBACK_PRE_FLUSH=0` 可以關掉。
+- **page cache 上限**（選用，`--cache-cap N`）：把指令放進 guest 裡的 cgroup 執行，並設定 `memory.high = N MiB`。重度指令的檔案快取會一直重複使用同一批頁面，不會擴散到整個 guest，所以 diff 會比較小（見下面「讓重度步驟變便宜」）。
+- **對外連線標記**：用 nftables 計數器（放在自己的獨立表格裡）記錄每一步有沒有往 VM 外面送資料（連到 host 的 SSH 不算）。倒回時如果跨過這種步驟，stepback 會提醒：它在遠端系統做的事沒有被復原。讀不到計數器時，一律當作這一步有連外。
 
 ## 需求
 
 - 有 KVM 的 Linux，或是有 `/dev/kvm` 的 Windows 11 + WSL2
-- root 權限（tap 網卡、loop mount、iptables 都需要）
-- Python 3.10 以上（只用標準函式庫）、`curl`、`ssh`
+- root 權限（tap 網卡、loop mount、iptables、nftables 都需要）
+- Python 3.10 以上（只用標準函式庫）、`curl`、`ssh`、`nft`
 
 ## 安裝
 
@@ -40,6 +42,8 @@ WSL 重開之後 loop mount 會消失，要重新掛載：`mount -o loop /root/s
 ./sb start                          # 開一台 VM（512 MiB、2 vCPU），存 step 0
 ./sb exec "pip install X"           # 執行指令，然後存一步
 ./sb exec --epoch-ms 100 "make"     # 同上，加上步驟內 epoch
+./sb exec --cache-cap 128 "apt-get install -y gcc"   # 同上，page cache 上限 128 MiB
+./sb peek "cat /etc/hostname"       # 執行指令但不存成一步
 ./sb log                            # 列出每一步的暫停時間、dirty 記憶體、磁碟變動
 ./sb undo                           # 回到目前這一步的上一步
 ./sb goto 3                         # 回到 step 3 剛執行完的狀態
@@ -59,14 +63,14 @@ WSL 重開之後 loop mount 會消失，要重新掛載：`mount -o loop /root/s
 claude mcp add stepback -- wsl -u root -e /mnt/c/<repo 路徑>/sb mcp
 ```
 
-設定 `STEPBACK_EPOCH_MS` 就能讓 MCP 呼叫也使用 epoch。
+設定 `STEPBACK_EPOCH_MS` 或 `STEPBACK_CACHE_CAP_MB`，就能讓 MCP 呼叫也使用 epoch 或 page cache 上限。
 
 ## 測試與 benchmark
 
 ```bash
 python3 -m unittest discover -s tests     # 不用開 VM（diskstat 測試需要 XFS mount）
 python3 tests/mcp_e2e.py                   # 用真的 VM 測 MCP server
-python3 bench/run_bench.py all             # scenarios、memsweep、growth、epochsweep
+python3 bench/run_bench.py all             # scenarios、memsweep、growth、epochsweep、cachecap、heavysize
 python bench/agent_run.py                  # 讓真的 agent 跑 10 題（在 Windows 端執行，需要 `claude`）
 ```
 
@@ -113,9 +117,43 @@ python bench/agent_run.py                  # 讓真的 agent 跑 10 題（在 Wi
 - 暫停 ≈ 7.6 ms + 每 MiB dirty 記憶體 1.5 ms（r = 0.97）。
 - 沒有任何一步的 dirty 記憶體是 0。16 步裡有 5 步（31%）連過外網。
 - 整體來看，guest 被暫停的時間占 agent 總時間 1.3%。恢復執行後組記憶體檔和 flush 又占 3.2%，這部分目前會讓 tool 晚一點回覆，之後可以改成背景執行。
+- 加上暫停前 flush（現在是預設）之後，同樣 10 題再跑一次，也是 10 題全過，花 0.11 美元，走了 17 步。重度步驟弄髒的記憶體跟上次差不多，但暫停從 504～785 ms 降到 209～402 ms（中位數 652 → 319 ms）。p90 從 672 ms 降到 330 ms，guest 被暫停的時間占比從 1.3% 降到 0.7%（`bench/results/agent-20261129-031505-sonnet/`）。這一輪的連外計數器是壞的（nftables 的 chain 取名叫 `fwd`，剛好是 nft 的保留字），所以每一步的連外流量都顯示為未知。這已經修好了，`tests/mcp_e2e.py` 現在也會檢查。
 - 在要求恢復原狀的那一題，agent 裝了 pip 和兩個套件並量了速度，接著呼叫 `sandbox_goto` 回到安裝之前的狀態，再寫入 `answer.txt`。它也轉告使用者：下載套件這個對外動作本身沒辦法復原。
 
 **儲存空間**：100 個小步驟（加一行字、改寫一個 4 KB 檔案），每步約 9.4 MB。100 步後總共 1.46 GB，其中包含 step 0 那份 512 MB 的完整記憶體。
+
+## 讓重度步驟變便宜
+
+真實 agent 那輪顯示，暫停時間幾乎都集中在少數重度步驟，主要是裝套件。我們用三個重度指令測了三種做法，每次都從同一個存檔狀態、512 MiB 的 guest 開始。三個指令是：`apt-get install gcc`、用 `dd` 寫 300 MB 再 `sync`、用 `tar` 讀遍整個 `/usr`（只讀不寫）。
+
+**丟掉 guest 的快取，或回報空閒頁面，都沒有用。** Firecracker 會把 dirty bitmap 標記的頁面全部寫出去，而 balloon 裝置丟掉頁面時不會清掉這個標記（v1.18.0 的 `src/vmm/src/vstate/memory.rs` 裡的 `dump_dirty` 和 `discard_range`）。guest 已經釋放的頁面還是會被存，只是存成全零。這點是讀原始碼確認的，沒有另外做實驗。
+
+**用 guest 的 cgroup 限制 page cache**（`--cache-cap`）。dirty bitmap 算的是頁面數量，不是寫入次數，所以一直重複使用同一小批頁面的指令，留下的 diff 就小。每步 dirty 記憶體：
+
+| 指令 | 不限 | 256 MiB | 128 MiB | 64 MiB |
+|---|---|---|---|---|
+| `dd` 300 MB + `sync` | 330 MB | 276 MB | 145 MB | 78 MB |
+| `tar` 讀遍 `/usr`（只讀） | 280 MB | 276 MB | 190 MB | 148 MB |
+| `apt-get install gcc` | 380 MB | 372 MB | 230 MB | 逾時 |
+
+只是讀檔也會弄髒 guest 記憶體，因為資料要先複製進 guest 的 page cache。上限設成 64 MiB 時，apt 和 dpkg 本身的記憶體也被算進去而不夠用（`memory.high` 會連它們自己的記憶體一起算），一直被限速，直到 900 秒逾時。
+
+**暫停前先 flush。** 只加上限的話，暫停幾乎沒變短：`dd` 加 64 MiB 上限時只弄髒 78 MB，卻還是停了約 300 ms。這段暫停其實是 Firecracker 對磁碟檔做 fsync，把 guest 剛寫的 300 MB 寫出去。改成在暫停前由 host 先 flush 磁碟檔，這些工作就移到暫停之外了。兩次的平均：
+
+| 指令 | 什麼都不做 | 只開 flush | 只加上限 | 上限 + flush |
+|---|---|---|---|---|
+| `dd` 300 MB + `sync` | 685 ms | 409 ms | 299 ms（64 MiB） | **55 ms**（64 MiB） |
+| `apt-get install gcc` | 585 ms | 339 ms | 640 ms（128 MiB） | **261 ms**（128 MiB） |
+
+兩個做法要搭配才有效：上限縮小暫停裡記憶體的部分，flush 拿掉磁碟的部分。flush 本身花了 20～360 ms，但這段時間 guest 照常在跑。暫停前 flush 現在預設開啟。
+
+**上限不適合當真實 agent 的預設值。** 我們用 `--cache-cap 128` 重跑 agent 任務。在 `venv` 那題，Sonnet 選擇安裝 `python3-full`，這會連帶裝一大堆套件。在 128 MiB 上限下，apt 和 dpkg 被限速卡了 20 分鐘以上，而不設上限時同一題只花 38 秒。agent 會裝什麼事先無法得知，所以上限預設關閉。對於已知的工作，例如會串流寫入大檔案的 build，它仍然有用。
+
+**guest 大小決定上限。** 不加上限時，`apt-get install gcc` 在 256 MiB 的 guest 弄髒 207 MB，512 MiB 弄髒 379 MB，1 GiB 弄髒約 500 MB，暫停分別約 0.3 秒、0.5～1.6 秒、2.5～2.7 秒。重度步驟會盡量填滿 page cache，所以最長的暫停會隨 guest 記憶體變大。
+
+這台機器上的暫停時間雜訊很大。同樣的設定，這次停 225 ms，下次可能停 815 ms，因為 WSL 主機的 I/O 會干擾。dirty 記憶體的數字則每次都很接近。
+
+原始資料：`bench/results/20261128-224247`（上限 256～64）、`20261128-231825`（上限 × flush）、`20261128-232419`（guest 大小）。
 
 ## 學到的事
 
@@ -126,7 +164,7 @@ python bench/agent_run.py                  # 讓真的 agent 跑 10 題（在 Wi
 5. **兩個儲存上的坑。** 第一，Firecracker 建 snapshot 時一定會對磁碟檔做 fsync。XFS 放在 loop 裝置上時，這個 fsync 會把整個映像檔的髒頁全部寫出去，所以暫停時間從 9 ms 一路長到 180 ms，直到改成每步之後主動 flush 才解決。第二，XFS 預設會替每個分散的 4 KB 寫入預留 128 KB 的寫時複製空間，讓每步佔掉約 46 MB 而不是 9 MB，直到把 `cowextsize` 設成 4 KB 才正常。
 6. **還原時間大部分花在重新連線。** 載入 snapshot 只要 11～15 ms，剩下約 400 ms 是重開 Firecracker 和等 SSH。改用 vsock 可以省掉大部分。
 7. **真的 agent 走的步數少、每步很大。** Sonnet 常常一個指令就把安裝、設定、測試全部做完。每個指令只存一次的話，沒辦法倒回到這種大步驟的中間。
-8. **重度步驟大多是 guest 的 page cache。** 裝套件會把 guest 的 page cache 塞滿，這些頁面雖然資料也在磁碟上，仍然算 dirty。接下來可以試兩個方向：存檔前先丟掉 guest 乾淨的 page cache，或讓 guest 把空閒頁面回報給 host。
+8. **重度步驟大多是 guest 的 page cache，再加上磁碟的 fsync。** 事後才丟掉快取沒有用，因為 Firecracker 還是會把所有 dirty 過的頁面存下來。用 guest 的 cgroup 限制 page cache，能讓 dirty 量保持在小範圍；在暫停前先由 host flush，能把磁碟 fsync 移出暫停。兩者一起用，寫入 300 MB 的暫停從 685 ms 降到 55 ms，apt 安裝從 585 ms 降到 261 ms。
 
 ## 相關研究
 
@@ -148,3 +186,4 @@ stepback 用的是單純的 Firecracker snapshot 倒回整台 VM，並量測這�
 - Firecracker 的 incremental（diff）snapshot 在上游仍是 developer preview。
 - 數字來自 WSL2 巢狀虛擬化和 loop 裝置上的 XFS，沒有在實體 Linux 上驗證過。
 - 舊步驟不會被自動清除。
+- `--cache-cap` 限制的是指令全部的記憶體，不只檔案快取。設得太低，吃記憶體的指令會慢到幾乎不動（apt 在 64 MiB 下一直沒跑完）。

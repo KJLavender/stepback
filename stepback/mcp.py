@@ -63,9 +63,11 @@ class Server:
                 s.start()
             elif s.fc_pid() is None:
                 s.goto(s.state.head)
-            st, out = s.exec(command, timeout=timeout, epoch_ms=int(os.environ.get("STEPBACK_EPOCH_MS", "0")))
+            st, out = s.exec(command, timeout=timeout,
+                             epoch_ms=int(os.environ.get("STEPBACK_EPOCH_MS", "0")),
+                             cache_cap_mb=int(os.environ.get("STEPBACK_CACHE_CAP_MB", "0")))
         tail = out if len(out) <= 20000 else "...(truncated)...\n" + out[-20000:]
-        note = " (sent data outside the sandbox; undo will not reverse that)" if st.egress_bytes > 0 else ""
+        note = " (sent data outside the sandbox; undo will not reverse that)" if st.egress_bytes != 0 else ""
         return f"{tail}\n[step {st.id}, exit code {st.exit_code}{note}]"
 
     def _goto(self, s, rec):
@@ -98,7 +100,7 @@ class Server:
         rows = []
         for x in s.state.steps:
             mark = "*" if x.id == s.state.head else " "
-            net = " [net]" if x.egress_bytes > 0 else ""
+            net = " [net]" if x.egress_bytes != 0 else ""
             rows.append(f"{x.id}{mark} parent={x.parent} exit={x.exit_code}{net}  {x.cmd[:200]}")
         return "\n".join(rows)
 

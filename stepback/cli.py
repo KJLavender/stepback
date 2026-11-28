@@ -20,7 +20,7 @@ def print_log(s):
         par = "" if x.parent is None else str(x.parent)
         print(f"{x.id:>3}{mark} {par:>3} {rc:>3} {x.exec_ms:>7.0f}ms {x.stopped_ms:>6.1f}ms "
               f"{x.snap_ms:>5.1f}ms {x.disk_ms:>4.1f}ms {x.materialize_ms:>5.0f}ms "
-              f"{_mb(x.dirty_mem_bytes):>9} {_mb(x.disk_changed_bytes):>8} {'out' if x.egress_bytes > 0 else '':>3}  {x.cmd[:60]}")
+              f"{_mb(x.dirty_mem_bytes):>9} {_mb(x.disk_changed_bytes):>8} {'out' if x.egress_bytes > 0 else '?' if x.egress_bytes < 0 else '':>3}  {x.cmd[:60]}")
 
 
 def main(argv=None):
@@ -35,6 +35,8 @@ def main(argv=None):
     se.add_argument("--timeout", type=float)
     se.add_argument("--epoch-ms", type=int, default=int(os.environ.get("STEPBACK_EPOCH_MS", "0")),
                     help="while the command runs, drain dirty memory every N ms so the final pause stays short (0 = off)")
+    se.add_argument("--cache-cap", type=int, default=int(os.environ.get("STEPBACK_CACHE_CAP_MB", "0")),
+                    help="run the command in a guest cgroup with memory.high=N MiB to bound page-cache churn (0 = off)")
     sk = sub.add_parser("peek", help="run a command in the guest WITHOUT taking a checkpoint (for checks)")
     sk.add_argument("cmd")
     sub.add_parser("log", help="list steps")
@@ -59,7 +61,7 @@ def main(argv=None):
             st = s.start(mem_mib=a.mem, vcpus=a.vcpus)
             print(f"step 0 ready (Full snapshot, guest stopped {st.stopped_ms:.1f} ms)")
         elif a.op == "exec":
-            st, out = s.exec(a.cmd, timeout=a.timeout, epoch_ms=a.epoch_ms)
+            st, out = s.exec(a.cmd, timeout=a.timeout, epoch_ms=a.epoch_ms, cache_cap_mb=a.cache_cap)
             sys.stdout.write(out)
             ep = f" epochs={st.epochs} (max stop {st.epoch_stop_max_ms:.1f}ms)" if st.epochs else ""
             print(f"[step {st.id}] rc={st.exit_code} stopped={st.stopped_ms:.1f}ms{ep} "

@@ -1,0 +1,31 @@
+workload,cap_mib,rep,rc,exec_s,dirty_mib,stop_ms,out
+apt-gcc,0,0,0,27.77,387.2,4073.6,"is not installed
+gcc (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0"
+apt-gcc,0,1,0,28.48,385.7,763.0,"is not installed
+gcc (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0"
+apt-gcc,256,0,0,25.06,367.0,1394.4,"is not installed
+gcc (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0"
+apt-gcc,256,1,0,24.49,378.0,777.8,"is not installed
+gcc (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0"
+apt-gcc,128,0,0,23.43,227.6,978.7,"is not installed
+gcc (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0"
+apt-gcc,128,1,0,22.12,232.5,2018.9,"is not installed
+gcc (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0"
+apt-gcc,64,0,124,900.01,104.4,450.7,timeout after 900s
+apt-gcc,64,1,124,900.02,105.6,287.5,timeout after 900s
+dd-write,0,0,0,4.44,319.7,728.3,ok
+dd-write,0,1,0,3.45,331.2,440.0,ok
+dd-write,256,0,0,2.64,276.5,724.1,ok
+dd-write,256,1,0,2.36,275.5,781.9,ok
+dd-write,128,0,0,1.93,144.0,515.2,ok
+dd-write,128,1,0,1.89,146.0,511.7,ok
+dd-write,64,0,0,1.61,78.1,558.7,ok
+dd-write,64,1,0,1.49,79.4,449.3,ok
+read-usr,0,0,0,3.39,275.6,225.5,294789120
+read-usr,0,1,0,3.5,275.5,340.3,294789120
+read-usr,256,0,0,3.67,276.0,446.5,294789120
+read-usr,256,1,0,3.51,275.5,219.0,294789120
+read-usr,128,0,0,3.4,194.6,89.4,294789120
+read-usr,128,1,0,3.31,180.4,145.8,294789120
+read-usr,64,0,0,3.33,141.7,160.2,294789120
+read-usr,64,1,0,3.28,145.1,110.2,294789120

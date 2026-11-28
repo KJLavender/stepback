@@ -4,6 +4,7 @@
     python3 bench/run_bench.py memsweep    # pause/restore cost vs guest memory size
     python3 bench/run_bench.py growth      # storage used after 10..100 steps
     python3 bench/run_bench.py epochsweep  # final / max pause vs intra-step epoch interval
+    python3 bench/run_bench.py cachecap    # dirty memory vs guest memory.high cap
     python3 bench/run_bench.py all
 
 Writes CSV/JSON into bench/results/<timestamp>/.
@@ -186,6 +187,65 @@ def epochsweep(intervals=(0, 50, 100, 200, 500), reps=3):
     return rows
 
 
+CACHE_WORKLOADS = {
+    "apt-gcc": "DEBIAN_FRONTEND=noninteractive apt-get install -y -qq gcc >/dev/null && gcc --version | head -1",
+    "dd-write": "dd if=/dev/urandom of=/root/big.bin bs=1M count=300 status=none && sync && echo ok",
+    "read-usr": "tar cf - /usr 2>/dev/null | wc -c",
+}
+
+
+# memory.high=64M starves apt/dpkg itself (it timed out after 900 s twice), so apt stops at 128
+CACHE_CAPS = {"apt-gcc": (0, 128), "dd-write": (0, 128, 64), "read-usr": (0, 128, 64)}
+
+
+def cachecap(reps=2):
+    """Heavy steps: guest memory.high cap x host pre-pause flush, with the pause broken down."""
+    import stepback.session as sess
+    s = fresh("bench-cache", 512)
+    run(s, "DEBIAN_FRONTEND=noninteractive apt-get update -qq && echo updated", timeout=600)
+    base = s.state.head
+    rows = []
+    for name, cmd in CACHE_WORKLOADS.items():
+        for cap in CACHE_CAPS[name]:
+            for pre in (False, True):
+                sess.PRE_FLUSH = pre
+                for r in range(reps):
+                    s.goto(base)
+                    st, out = s.exec(cmd, timeout=300, cache_cap_mb=cap)
+                    row = {"workload": name, "cap_mib": cap, "pre_flush": pre, "rep": r, "rc": st.exit_code,
+                           "exec_s": round(st.exec_ms / 1000, 2), "dirty_mib": round(st.dirty_mem_bytes / 2**20, 1),
+                           "disk_mib": round(st.disk_changed_bytes / 2**20, 1),
+                           "pre_flush_ms": round(st.pre_flush_ms, 1), "stop_ms": round(st.stopped_ms, 1),
+                           "snap_ms": round(st.snap_ms, 1), "reflink_ms": round(st.disk_ms, 1)}
+                    print("  ", row)
+                    rows.append(row)
+    sess.PRE_FLUSH = True
+    write_csv(os.path.join(OUT, "cachecap.csv"), rows)
+    s.destroy()
+    return rows
+
+
+def heavysize(sizes=(256, 512, 1024), reps=2, workloads=("apt-gcc", "dd-write")):
+    """Heavy steps without a cap: does guest RAM size bound the dirty set?"""
+    rows = []
+    for mem in sizes:
+        s = fresh(f"bench-heavy{mem}", mem)
+        run(s, "DEBIAN_FRONTEND=noninteractive apt-get update -qq && echo updated", timeout=600)
+        base = s.state.head
+        for name in workloads:
+            for r in range(reps):
+                s.goto(base)
+                st, out = s.exec(CACHE_WORKLOADS[name], timeout=900)
+                row = {"mem_mib": mem, "workload": name, "rep": r, "rc": st.exit_code,
+                       "exec_s": round(st.exec_ms / 1000, 2), "dirty_mib": round(st.dirty_mem_bytes / 2**20, 1),
+                       "stop_ms": round(st.stopped_ms, 1)}
+                print("  ", row)
+                rows.append(row)
+        s.destroy()
+    write_csv(os.path.join(OUT, "heavysize.csv"), rows)
+    return rows
+
+
 def growth(n=100):
     s = Session("bench-growth")
     s.destroy()
@@ -219,6 +279,10 @@ def main():
         summary["growth"] = growth()
     if what in ("epochsweep", "all"):
         summary["epochsweep"] = epochsweep()
+    if what in ("cachecap", "all"):
+        summary["cachecap"] = cachecap()
+    if what in ("heavysize", "all"):
+        summary["heavysize"] = heavysize()
     with open(os.path.join(OUT, "summary.json"), "w") as f:
         json.dump(summary, f, indent=1, default=str)
     print("results in", OUT)

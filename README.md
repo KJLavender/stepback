@@ -15,13 +15,15 @@ Status: research prototype. Tested only on Windows 11 + WSL2 (Ubuntu 26.04, kern
 - **Consistency**: memory and disk are saved during the same pause. Data the guest has not written to disk yet is still in guest memory, so it is in the memory snapshot. No sync inside the guest is needed.
 - **Steps form a tree**. If you go back to step 3 and run something new, you start a new branch, and the old steps 4 and 5 are kept.
 - **Intra-step epochs** (optional, `--epoch-ms`): while a long command runs, stepback saves memory-only diffs at a fixed interval. When the command ends, only the pages changed since the last save are left, so the final pause is short. This is the epoch idea from Remus-style checkpointing, applied inside one agent step.
-- **Network marker**: an iptables counter records whether a step sent traffic out of the VM (SSH to the host is not counted). When you go back past such a step, stepback warns that whatever it did on remote systems was not undone.
+- **Pre-pause flush**: Firecracker always fsyncs the disk file while the VM is paused. stepback runs `fdatasync` on the disk file just before pausing, while the guest is still running, so the fsync during the pause has little left to do. Set `STEPBACK_PRE_FLUSH=0` to turn this off.
+- **Page-cache cap** (optional, `--cache-cap N`): runs the command inside a guest cgroup with `memory.high = N MiB`. Heavy commands then keep reusing the same guest pages for their file cache, instead of spreading over the whole guest. That keeps the diff small (see "Making heavy steps cheaper" below).
+- **Network marker**: an nftables counter, in its own table, records whether a step sent traffic out of the VM (SSH to the host is not counted). When you go back past such a step, stepback warns that whatever it did on remote systems was not undone. If the counter cannot be read, the step is treated as if it sent traffic.
 
 ## Requirements
 
 - Linux with KVM, or Windows 11 + WSL2 with `/dev/kvm`
-- root (for the tap device, loop mount and iptables)
-- Python 3.10+ (standard library only), `curl`, `ssh`
+- root (for the tap device, loop mount, iptables and nftables)
+- Python 3.10+ (standard library only), `curl`, `ssh`, `nft`
 
 ## Setup
 
@@ -40,6 +42,8 @@ The loop mount does not survive a WSL restart. To mount it again, run `mount -o 
 ./sb start                          # boot a VM (512 MiB, 2 vCPUs), save step 0
 ./sb exec "pip install X"           # run a command, then save a step
 ./sb exec --epoch-ms 100 "make"     # same, with intra-step epochs
+./sb exec --cache-cap 128 "apt-get install -y gcc"   # same, page cache capped at 128 MiB
+./sb peek "cat /etc/hostname"       # run a command without saving a step
 ./sb log                            # list steps, pause times, dirty memory, disk changes
 ./sb undo                           # go back to the parent of the current step
 ./sb goto 3                         # go back to the state right after step 3
@@ -59,14 +63,14 @@ Example for Claude Code on Windows:
 claude mcp add stepback -- wsl -u root -e /mnt/c/<path-to-repo>/sb mcp
 ```
 
-Set `STEPBACK_EPOCH_MS` to turn on epochs for MCP calls.
+Set `STEPBACK_EPOCH_MS` or `STEPBACK_CACHE_CAP_MB` to turn on epochs or the page-cache cap for MCP calls.
 
 ## Tests and benchmarks
 
 ```bash
 python3 -m unittest discover -s tests     # no VM needed (diskstat needs the XFS mount)
 python3 tests/mcp_e2e.py                   # MCP server against a real VM
-python3 bench/run_bench.py all             # scenarios, memsweep, growth, epochsweep
+python3 bench/run_bench.py all             # scenarios, memsweep, growth, epochsweep, cachecap, heavysize
 python bench/agent_run.py                  # real agent on 10 tasks (Windows side, needs `claude`)
 ```
 
@@ -113,9 +117,43 @@ The numbers below come from one machine (16 threads, 15.5 GB RAM, WSL2), under n
 - Pause ≈ 7.6 ms + 1.5 ms for each MiB of dirty memory (r = 0.97).
 - No step had zero dirty memory. 5 of the 16 steps (31%) sent traffic out of the VM.
 - Over the whole run, the guest was paused for 1.3% of the agent's wall time. Building memory files and flushing after resume took another 3.2%. That work currently delays the tool reply, but it could run in the background.
+- With the pre-pause flush (now the default), a second run of the same 10 tasks also passed 10/10, cost US$0.11 and took 17 steps. The heavy steps dirtied about the same amount of memory as before, but their pauses dropped from 504–785 ms to 209–402 ms (median 652 → 319 ms). p90 went from 672 to 330 ms, and the guest was paused for 0.7% of the wall time instead of 1.3% (`bench/results/agent-20261129-031505-sonnet/`). In that run the network counter was broken (the nftables chain was named `fwd`, which is an nft keyword), so every step shows egress as unknown. This is fixed, and `tests/mcp_e2e.py` now checks it.
 - In the rollback task, the agent installed pip and both packages and timed them. It then called `sandbox_goto` to return to the state before the install, wrote `answer.txt`, and told the user that the package downloads themselves could not be undone.
 
 **Storage**: 100 small steps (append a line, rewrite a 4 KB file) used about 9.4 MB each. Total use after 100 steps was 1.46 GB, including the 512 MB full memory image of step 0.
+
+## Making heavy steps cheaper
+
+The real-agent run showed that a few heavy steps, mostly package installs, account for almost all the pause time. We tried three ideas on three heavy commands, each started from the same saved state in a 512 MiB guest: `apt-get install gcc`, a 300 MB `dd` write followed by `sync`, and `tar` over all of `/usr` (reads only).
+
+**Dropping the guest's cache or reporting free pages does not help.** Firecracker writes every page that its dirty bitmap marks, and the bitmap is not cleared when the balloon device discards a page (`dump_dirty` and `discard_range` in `src/vmm/src/vstate/memory.rs`, v1.18.0). A page the guest has already freed is still saved, just as zeros. We read the code to confirm this and did not run an experiment.
+
+**Capping the page cache with a guest cgroup** (`--cache-cap`). The dirty bitmap counts pages, not writes, so a command that keeps reusing a small set of pages leaves a small diff. Dirty memory per step:
+
+| command | no cap | 256 MiB | 128 MiB | 64 MiB |
+|---|---|---|---|---|
+| `dd` 300 MB + `sync` | 330 MB | 276 MB | 145 MB | 78 MB |
+| `tar` over `/usr` (read only) | 280 MB | 276 MB | 190 MB | 148 MB |
+| `apt-get install gcc` | 380 MB | 372 MB | 230 MB | timed out |
+
+Even reading files dirties guest memory, because the data is copied into the guest's page cache. At 64 MiB, apt and dpkg themselves ran out of room (`memory.high` also counts their own memory) and were throttled until the 900 s timeout.
+
+**Pre-pause flush.** Capping alone barely shortened the pause: the `dd` step with a 64 MiB cap dirtied only 78 MB but still paused for about 300 ms. That pause was Firecracker's fsync of the disk file, which wrote out the 300 MB the guest had just written. Flushing the disk file from the host just before pausing moves that work out of the pause. Average of 2 runs:
+
+| command | nothing | pre-flush only | cap only | cap + pre-flush |
+|---|---|---|---|---|
+| `dd` 300 MB + `sync` | 685 ms | 409 ms | 299 ms (64 MiB) | **55 ms** (64 MiB) |
+| `apt-get install gcc` | 585 ms | 339 ms | 640 ms (128 MiB) | **261 ms** (128 MiB) |
+
+Each fix only works well together with the other one: the cap shrinks the memory part of the pause, and the pre-flush removes the disk part. The pre-flush itself took 20–360 ms, but the guest keeps running during that time. Pre-flush is now on by default.
+
+**The cap is not safe as a default for a real agent.** We re-ran the agent tasks with `--cache-cap 128`. In the `venv` task, Sonnet chose to install `python3-full`, which pulls in a large set of packages. Under the 128 MiB limit, apt and dpkg sat throttled for more than 20 minutes, while the same task took 38 s without the cap. You cannot know in advance what an agent will install, so the cap stays off by default. It is still useful for workloads you know, such as a build that streams large files.
+
+**Guest size sets the ceiling.** Without a cap, `apt-get install gcc` dirtied 207 MB in a 256 MiB guest, 379 MB in 512 MiB and about 500 MB in 1 GiB, with pauses of about 0.3 s, 0.5–1.6 s and 2.5–2.7 s. A heavy step fills whatever page cache it can, so the worst pause grows with guest RAM.
+
+Pause times on this machine are noisy. The same setup can pause for 225 ms in one run and 815 ms in the next, because host I/O from WSL gets in the way. The dirty-memory numbers repeat closely between runs.
+
+Raw data: `bench/results/20261128-224247` (caps 256–64), `20261128-231825` (cap × pre-flush) and `20261128-232419` (guest size).
 
 ## What we learned
 
@@ -126,7 +164,7 @@ The numbers below come from one machine (16 threads, 15.5 GB RAM, WSL2), under n
 5. **Two storage traps.** First, Firecracker always fsyncs the disk file during a snapshot. On a loop-mounted XFS, that fsync flushes every dirty page of the whole image file, so pauses grew from 9 ms to 180 ms until stepback started flushing after each step. Second, XFS by default reserves 128 KB of copy-on-write space for each scattered 4 KB write. That made each step cost about 46 MB instead of 9 MB, until stepback set `cowextsize` to 4 KB.
 6. **Restore is dominated by reconnecting.** Loading the snapshot takes 11–15 ms. The other ~400 ms is spawning Firecracker and waiting for SSH. A vsock channel would cut most of that.
 7. **A real agent takes few, large steps.** Sonnet often installs, configures and tests in a single command. With one checkpoint per command, undo cannot go back to a point inside such a step.
-8. **Heavy steps are mostly guest page cache.** Package installs fill the guest's page cache, and those pages count as dirty even though the data is also on disk. Two ideas to test next: drop the guest's clean page cache before a checkpoint, or have the guest report free pages to the host.
+8. **Heavy steps are mostly guest page cache, plus the disk fsync.** Dropping the cache after the fact does not help, because Firecracker still saves every page that was dirty. Capping the page cache with a guest cgroup keeps the dirty set small. A host flush just before the pause takes the disk fsync out of the pause. Together they cut a 300 MB write from 685 ms to 55 ms of pause, and an apt install from 585 ms to 261 ms.
 
 ## Related work
 
@@ -148,3 +186,4 @@ stepback restores the whole VM with plain Firecracker snapshots, and it measures
 - Firecracker's incremental (diff) snapshots are still a developer preview upstream.
 - The numbers come from WSL2 nested virtualization with XFS on a loop device. They have not been checked on bare-metal Linux.
 - Old steps are never garbage-collected.
+- `--cache-cap` limits all of the command's memory, not only its file cache. Set it too low and memory-hungry commands crawl (apt with 64 MiB never finished).

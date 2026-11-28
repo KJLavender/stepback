@@ -39,7 +39,10 @@ def main():
     ok &= not err and "rm /root/keep.txt" in text and "curl" in text and "Warning" in text
     err, text = tool("sandbox_exec", command="cat /root/keep.txt")
     ok &= not err and "precious" in text
-    tool("sandbox_log")
+    err, text = tool("sandbox_log")
+    lines = {l.split()[0].rstrip("*"): l for l in text.splitlines()}
+    # only the curl step talked to the outside world
+    ok &= "[net]" in lines["2"] and "[net]" not in lines["1"] and "[net]" not in lines["3"]
     err, text = tool("sandbox_undo")
     # step 4 (the cat) was taken on top of step 1, so undo lands on step 1
     ok &= not err and "right after step 1" in text and "cat /root/keep.txt" in text
