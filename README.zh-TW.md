@@ -67,7 +67,10 @@ claude mcp add stepback -- wsl -u root -e /mnt/c/<repo 路徑>/sb mcp
 python3 -m unittest discover -s tests     # 不用開 VM（diskstat 測試需要 XFS mount）
 python3 tests/mcp_e2e.py                   # 用真的 VM 測 MCP server
 python3 bench/run_bench.py all             # scenarios、memsweep、growth、epochsweep
+python bench/agent_run.py                  # 讓真的 agent 跑 10 題（在 Windows 端執行，需要 `claude`）
 ```
+
+`agent_run.py` 預設用 Sonnet，設定 `STEPBACK_AGENT_MODEL=haiku` 可以換模型。
 
 結果會寫到 `bench/results/<時間>/`。
 
@@ -103,6 +106,15 @@ python3 bench/run_bench.py all             # scenarios、memsweep、growth、epo
 | 200 ms | 12 ms | 123 ms | 521 ms | 2.3 秒 |
 | 500 ms | 36 ms | 200 ms | 454 ms | 2.2 秒 |
 
+**真的 agent。** `bench/agent_run.py` 讓 Claude Code 以 print 模式執行（`claude -p`，模型用 Sonnet），只給它四個沙盒 tool，然後跑 10 個日常任務。任務包括：寫腳本、架 nginx、建 virtualenv、建 SQLite 資料庫、修 bug、分析 log、清檔案、裝 gcc、設 cron，還有一題要求 agent 做完後把系統恢復原狀。它用的是你的 Claude Code 登入，不需要 API key。結果在 `bench/results/agent-20261128-082149-sonnet/`，用 `python bench/agent_report.py <資料夾>` 可以印出摘要。
+
+- 10 題全部通過，總共花 0.14 美元。agent 只走了 16 步，因為 Sonnet 大多一兩個大指令就把事情做完。
+- 每步暫停：中位數 33 ms，p90 672 ms，最長 785 ms。暫停時間分成兩群：用 apt 裝套件的步驟，會讓 512 MB 的 guest 弄髒 320～470 MB，因為下載的套件把 guest 的 page cache 塞滿了；其他步驟只弄髒 11～28 MB。
+- 暫停 ≈ 7.6 ms + 每 MiB dirty 記憶體 1.5 ms（r = 0.97）。
+- 沒有任何一步的 dirty 記憶體是 0。16 步裡有 5 步（31%）連過外網。
+- 整體來看，guest 被暫停的時間占 agent 總時間 1.3%。恢復執行後組記憶體檔和 flush 又占 3.2%，這部分目前會讓 tool 晚一點回覆，之後可以改成背景執行。
+- 在要求恢復原狀的那一題，agent 裝了 pip 和兩個套件並量了速度，接著呼叫 `sandbox_goto` 回到安裝之前的狀態，再寫入 `answer.txt`。它也轉告使用者：下載套件這個對外動作本身沒辦法復原。
+
 **儲存空間**：100 個小步驟（加一行字、改寫一個 4 KB 檔案），每步約 9.4 MB。100 步後總共 1.46 GB，其中包含 step 0 那份 512 MB 的完整記憶體。
 
 ## 學到的事
@@ -113,6 +125,8 @@ python3 bench/run_bench.py all             # scenarios、memsweep、growth、epo
 4. **epoch 可以把暫停從指令結束時移開。** 間隔設 100～200 ms 時，重度指令結束後的暫停從約 540 ms 降到約 11 ms，最長的單次暫停也降到約 90～120 ms。代價是暫停總和變多、指令變慢，因為同一頁被重複寫的話會被重複複製。這就是 epoch 長度的經典取捨。
 5. **兩個儲存上的坑。** 第一，Firecracker 建 snapshot 時一定會對磁碟檔做 fsync。XFS 放在 loop 裝置上時，這個 fsync 會把整個映像檔的髒頁全部寫出去，所以暫停時間從 9 ms 一路長到 180 ms，直到改成每步之後主動 flush 才解決。第二，XFS 預設會替每個分散的 4 KB 寫入預留 128 KB 的寫時複製空間，讓每步佔掉約 46 MB 而不是 9 MB，直到把 `cowextsize` 設成 4 KB 才正常。
 6. **還原時間大部分花在重新連線。** 載入 snapshot 只要 11～15 ms，剩下約 400 ms 是重開 Firecracker 和等 SSH。改用 vsock 可以省掉大部分。
+7. **真的 agent 走的步數少、每步很大。** Sonnet 常常一個指令就把安裝、設定、測試全部做完。每個指令只存一次的話，沒辦法倒回到這種大步驟的中間。
+8. **重度步驟大多是 guest 的 page cache。** 裝套件會把 guest 的 page cache 塞滿，這些頁面雖然資料也在磁碟上，仍然算 dirty。接下來可以試兩個方向：存檔前先丟掉 guest 乾淨的 page cache，或讓 guest 把空閒頁面回報給 host。
 
 ## 相關研究
 

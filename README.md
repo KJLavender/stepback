@@ -67,7 +67,10 @@ Set `STEPBACK_EPOCH_MS` to turn on epochs for MCP calls.
 python3 -m unittest discover -s tests     # no VM needed (diskstat needs the XFS mount)
 python3 tests/mcp_e2e.py                   # MCP server against a real VM
 python3 bench/run_bench.py all             # scenarios, memsweep, growth, epochsweep
+python bench/agent_run.py                  # real agent on 10 tasks (Windows side, needs `claude`)
 ```
+
+`agent_run.py` uses Sonnet by default; set `STEPBACK_AGENT_MODEL=haiku` to try another model.
 
 Results are written to `bench/results/<timestamp>/`.
 
@@ -103,6 +106,15 @@ The numbers below come from one machine (16 threads, 15.5 GB RAM, WSL2), under n
 | 200 ms | 12 ms | 123 ms | 521 ms | 2.3 s |
 | 500 ms | 36 ms | 200 ms | 454 ms | 2.2 s |
 
+**A real agent.** `bench/agent_run.py` gives Claude Code in print mode (`claude -p`, model Sonnet) only the four sandbox tools, then runs 10 everyday tasks. The tasks are: write a script, set up nginx, make a virtualenv, create a SQLite database, fix a bug, analyze a log, clean up files, install gcc, set up a cron job, and one task that asks the agent to leave the system as it found it. It uses your Claude Code login, not an API key. Results are in `bench/results/agent-20261128-082149-sonnet/`; `python bench/agent_report.py <dir>` prints the summary.
+
+- All 10 tasks passed, for a total of US$0.14. The agent took only 16 steps, because Sonnet did most tasks in one or two large commands.
+- Pause per step: median 33 ms, p90 672 ms, max 785 ms. The pauses split into two groups. Steps that install packages with apt dirty 320–470 MB of the 512 MB guest, because the guest page cache fills up with downloaded packages. The other steps dirty 11–28 MB.
+- Pause ≈ 7.6 ms + 1.5 ms for each MiB of dirty memory (r = 0.97).
+- No step had zero dirty memory. 5 of the 16 steps (31%) sent traffic out of the VM.
+- Over the whole run, the guest was paused for 1.3% of the agent's wall time. Building memory files and flushing after resume took another 3.2%. That work currently delays the tool reply, but it could run in the background.
+- In the rollback task, the agent installed pip and both packages and timed them. It then called `sandbox_goto` to return to the state before the install, wrote `answer.txt`, and told the user that the package downloads themselves could not be undone.
+
 **Storage**: 100 small steps (append a line, rewrite a 4 KB file) used about 9.4 MB each. Total use after 100 steps was 1.46 GB, including the 512 MB full memory image of step 0.
 
 ## What we learned
@@ -113,6 +125,8 @@ The numbers below come from one machine (16 threads, 15.5 GB RAM, WSL2), under n
 4. **Epochs move the pause off the end of the command.** With a 100–200 ms interval, the pause after a heavy command drops from about 540 ms to about 11 ms. The longest single pause drops to about 90–120 ms. The cost is more total pause time and a slower command, because pages that are written again get copied again. This is the classic epoch-length trade-off.
 5. **Two storage traps.** First, Firecracker always fsyncs the disk file during a snapshot. On a loop-mounted XFS, that fsync flushes every dirty page of the whole image file, so pauses grew from 9 ms to 180 ms until stepback started flushing after each step. Second, XFS by default reserves 128 KB of copy-on-write space for each scattered 4 KB write. That made each step cost about 46 MB instead of 9 MB, until stepback set `cowextsize` to 4 KB.
 6. **Restore is dominated by reconnecting.** Loading the snapshot takes 11–15 ms. The other ~400 ms is spawning Firecracker and waiting for SSH. A vsock channel would cut most of that.
+7. **A real agent takes few, large steps.** Sonnet often installs, configures and tests in a single command. With one checkpoint per command, undo cannot go back to a point inside such a step.
+8. **Heavy steps are mostly guest page cache.** Package installs fill the guest's page cache, and those pages count as dirty even though the data is also on disk. Two ideas to test next: drop the guest's clean page cache before a checkpoint, or have the guest report free pages to the host.
 
 ## Related work
 

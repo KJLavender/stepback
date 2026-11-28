@@ -35,6 +35,8 @@ def main(argv=None):
     se.add_argument("--timeout", type=float)
     se.add_argument("--epoch-ms", type=int, default=int(os.environ.get("STEPBACK_EPOCH_MS", "0")),
                     help="while the command runs, drain dirty memory every N ms so the final pause stays short (0 = off)")
+    sk = sub.add_parser("peek", help="run a command in the guest WITHOUT taking a checkpoint (for checks)")
+    sk.add_argument("cmd")
     sub.add_parser("log", help="list steps")
     sg = sub.add_parser("goto", help="restore memory + disk to step N")
     sg.add_argument("step", type=int)
@@ -63,6 +65,10 @@ def main(argv=None):
             print(f"[step {st.id}] rc={st.exit_code} stopped={st.stopped_ms:.1f}ms{ep} "
                   f"dirtyMem={_mb(st.dirty_mem_bytes)} diskChg={_mb(st.disk_changed_bytes)}", file=sys.stderr)
             return st.exit_code or 0
+        elif a.op == "peek":
+            r = s.ssh(a.cmd)
+            sys.stdout.write(r.stdout + r.stderr)
+            return r.returncode
         elif a.op == "log":
             print_log(s)
         elif a.op in ("goto", "undo"):
