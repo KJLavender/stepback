@@ -1,0 +1,11 @@
+# planning notes stay local
+PLAN.md
+PLANS.md
+plan.md
+*-plan.md
+*_plan.md
+PLAN-*.md
+plans/
+
+__pycache__/
+*.pyc

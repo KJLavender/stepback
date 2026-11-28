@@ -1,0 +1,59 @@
+{
+ "growth": [
+  {
+   "steps": 0,
+   "used_mib": 513.4,
+   "unique_mib": 512.0
+  },
+  {
+   "steps": 10,
+   "used_mib": 610.1,
+   "unique_mib": 607.9
+  },
+  {
+   "steps": 20,
+   "used_mib": 704.7,
+   "unique_mib": 701.6
+  },
+  {
+   "steps": 30,
+   "used_mib": 799.7,
+   "unique_mib": 795.6
+  },
+  {
+   "steps": 40,
+   "used_mib": 894.0,
+   "unique_mib": 888.9
+  },
+  {
+   "steps": 50,
+   "used_mib": 988.7,
+   "unique_mib": 982.5
+  },
+  {
+   "steps": 60,
+   "used_mib": 1082.6,
+   "unique_mib": 1075.2
+  },
+  {
+   "steps": 70,
+   "used_mib": 1176.8,
+   "unique_mib": 1168.3
+  },
+  {
+   "steps": 80,
+   "used_mib": 1271.2,
+   "unique_mib": 1261.7
+  },
+  {
+   "steps": 90,
+   "used_mib": 1365.6,
+   "unique_mib": 1355.0
+  },
+  {
+   "steps": 100,
+   "used_mib": 1459.7,
+   "unique_mib": 1447.8
+  }
+ ]
+}

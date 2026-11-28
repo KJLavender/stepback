@@ -1,0 +1,4 @@
+#!/usr/bin/env bash
+# Wrapper: run the stepback CLI from this checkout (inside WSL, as root).
+here="$(cd "$(dirname "$0")" && pwd)"
+PYTHONPATH="$here${PYTHONPATH:+:$PYTHONPATH}" exec python3 -m stepback "$@"

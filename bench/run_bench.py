@@ -1,0 +1,228 @@
+"""Benchmarks for stepback (run inside WSL as root from the repo root):
+
+    python3 bench/run_bench.py scenarios   # destructive commands -> goto back -> verify
+    python3 bench/run_bench.py memsweep    # pause/restore cost vs guest memory size
+    python3 bench/run_bench.py growth      # storage used after 10..100 steps
+    python3 bench/run_bench.py epochsweep  # final / max pause vs intra-step epoch interval
+    python3 bench/run_bench.py all
+
+Writes CSV/JSON into bench/results/<timestamp>/.
+"""
+import csv
+import json
+import os
+import statistics
+import sys
+import time
+from dataclasses import asdict
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from stepback.session import Session  # noqa: E402
+
+OUT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "results", time.strftime("%Y%m%d-%H%M%S"))
+
+
+def fresh(name, mem=512):
+    s = Session(name)
+    s.destroy()
+    s = Session(name)
+    s.start(mem_mib=mem, vcpus=2)
+    return s
+
+
+def run(s, cmd, timeout=900):
+    st, out = s.exec(cmd, timeout=timeout)
+    print(f"  [{st.id:>3}] rc={st.exit_code:<3} stopped={st.stopped_ms:6.1f}ms dirty={st.dirty_mem_bytes/2**20:6.1f}M "
+          f"disk={st.disk_changed_bytes/2**20:6.1f}M  {cmd[:70]}")
+    return st, out
+
+
+def xfs_used(s, settle=True):
+    """Used bytes on the XFS mount; waits until XFS finishes freeing deleted files."""
+    def read():
+        os.sync()
+        v = os.statvfs(os.path.join(s.data, "mnt"))
+        return (v.f_blocks - v.f_bfree) * v.f_frsize
+    cur = read()
+    if not settle:
+        return cur
+    for _ in range(60):
+        time.sleep(1)
+        nxt = read()
+        if nxt == cur:
+            break
+        cur = nxt
+    return cur
+
+
+def write_csv(path, rows):
+    if not rows:
+        return
+    with open(path, "w", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=list(rows[0].keys()))
+        w.writeheader()
+        w.writerows(rows)
+
+
+# ---------------------------------------------------------------------------
+SCENARIOS = [
+    {
+        "name": "package-install",
+        "setup": [],
+        "damage": ["DEBIAN_FRONTEND=noninteractive apt-get update -qq && "
+                   "DEBIAN_FRONTEND=noninteractive apt-get install -y -qq python3-pip >/dev/null && pip3 --version",
+                   "pip3 install --break-system-packages -q requests rich && python3 -c 'import requests,rich;print(\"ok\")'"],
+        # (requests ships with the base rootfs, so check rich instead)
+        "verify": "command -v pip3 || echo NO_PIP; python3 -c 'import rich' 2>&1 | tail -1",
+        "expect": ["NO_PIP", "No module named 'rich'"],
+    },
+    {
+        "name": "rm-rf-project",
+        "setup": ["mkdir -p /root/project/src && for i in $(seq 1 200); do head -c 20000 /dev/urandom | base64 > /root/project/src/f$i.txt; done; "
+                  "cd /root/project && find . -type f | sort | xargs sha256sum | sha256sum | tee /root/project.sum"],
+        "damage": ["rm -rf /root/project && ls /root"],
+        "verify": "cd /root/project && find . -type f | sort | xargs sha256sum | sha256sum | diff - /root/project.sum && echo SAME",
+        "expect": ["SAME"],
+    },
+    {
+        "name": "break-etc",
+        "setup": ["sha256sum /etc/passwd /etc/resolv.conf > /root/etc.sum"],
+        # second command must fail: root can no longer log in over SSH
+        "damage": ["sed -i 's/^root:/xroot:/' /etc/passwd; echo broken > /etc/resolv.conf; echo done",
+                   "echo should-not-run"],
+        "verify": "sha256sum -c /root/etc.sum && echo ETC_OK",
+        "expect": ["ETC_OK"],
+    },
+    {
+        "name": "big-write",
+        "setup": ["df --output=used / | tail -1 > /root/df.before"],
+        "damage": ["dd if=/dev/urandom of=/root/big.bin bs=1M count=300 status=none && sync && ls -l /root/big.bin"],
+        "verify": "test ! -e /root/big.bin && echo GONE",
+        "expect": ["GONE"],
+    },
+]
+
+
+def scenarios():
+    s = fresh("bench-scen")
+    rows = []
+    for sc in SCENARIOS:
+        print(f"== {sc['name']}")
+        for c in sc["setup"]:
+            run(s, c)
+        before = s.state.head
+        damage_rc = []
+        for c in sc["damage"]:
+            st, _ = run(s, c)
+            damage_rc.append(st.exit_code)
+        rec = s.goto(before)
+        print(f"  goto {before}: load={rec['load_ms']:.1f}ms total={rec['total_ms']:.0f}ms")
+        st, out = run(s, sc["verify"])
+        ok = all(e in out for e in sc["expect"])
+        print(f"  verify: {'PASS' if ok else 'FAIL'}\n{out.strip()[:300]}")
+        rows.append({"scenario": sc["name"], "pass": ok, "damage_rc": damage_rc, **rec})
+    write_csv(os.path.join(OUT, "scenario_steps.csv"), [asdict(x) for x in s.state.steps])
+    write_csv(os.path.join(OUT, "scenario_restores.csv"), rows)
+    s.destroy()
+    return rows
+
+
+def memsweep(sizes=(256, 512, 1024, 2048), steps=10, restores=5):
+    rows = []
+    for mem in sizes:
+        print(f"== mem {mem} MiB")
+        s = fresh(f"bench-mem{mem}", mem)
+        full = s.state.steps[0]
+        sts = [run(s, "true")[0] for _ in range(steps)]
+        sts = sts[2:]  # first steps after boot still carry boot-time page-cache churn
+        loads, totals = [], []
+        for i in range(restores):
+            rec = s.goto(1 + (i % 5))
+            loads.append(rec["load_ms"])
+            totals.append(rec["total_ms"])
+        row = {
+            "mem_mib": mem,
+            "full_snap_ms": round(full.snap_ms, 1),
+            "step_stopped_ms_median": round(statistics.median(x.stopped_ms for x in sts), 1),
+            "step_stopped_ms_max": round(max(x.stopped_ms for x in sts), 1),
+            "step_snap_ms_median": round(statistics.median(x.snap_ms for x in sts), 1),
+            "step_dirty_mib_median": round(statistics.median(x.dirty_mem_bytes for x in sts) / 2**20, 2),
+            "materialize_ms_median": round(statistics.median(x.materialize_ms for x in sts)),
+            "load_ms_median": round(statistics.median(loads), 1),
+            "restore_total_ms_median": round(statistics.median(totals)),
+        }
+        print("  ", row)
+        rows.append(row)
+        write_csv(os.path.join(OUT, f"memsweep_steps_{mem}.csv"), [asdict(x) for x in s.state.steps])
+        s.destroy()
+    write_csv(os.path.join(OUT, "memsweep.csv"), rows)
+    return rows
+
+
+EPOCH_WORKLOAD = ("dd if=/dev/urandom of=/root/big.bin bs=1M count=300 status=none; "
+                  "sha256sum /root/big.bin > /root/big.sum; echo ok")
+
+
+def epochsweep(intervals=(0, 50, 100, 200, 500), reps=3):
+    """Same write-heavy command under different intra-step epoch intervals."""
+    s = fresh("bench-epoch", 1024)
+    base = s.state.head
+    rows = []
+    for ep in intervals:
+        for r in range(reps):
+            s.goto(base)
+            st, _ = s.exec(EPOCH_WORKLOAD, timeout=900, epoch_ms=ep)
+            row = {"epoch_ms": ep, "rep": r, "exec_ms": round(st.exec_ms),
+                   "final_stop_ms": round(st.stopped_ms, 1), "epochs": st.epochs,
+                   "epoch_stop_max_ms": round(st.epoch_stop_max_ms, 1),
+                   "stop_total_ms": round(st.stopped_ms + st.epoch_stop_total_ms, 1),
+                   "max_stop_ms": round(max(st.stopped_ms, st.epoch_stop_max_ms), 1),
+                   "final_dirty_mib": round(st.dirty_mem_bytes / 2**20, 1),
+                   "epoch_dirty_mib": round(st.epoch_dirty_bytes / 2**20, 1)}
+            print("  ", row)
+            rows.append(row)
+    write_csv(os.path.join(OUT, "epochsweep.csv"), rows)
+    s.destroy()
+    return rows
+
+
+def growth(n=100):
+    s = Session("bench-growth")
+    s.destroy()
+    used0 = xfs_used(s)
+    s = fresh("bench-growth")
+    unique = s.unique_bytes(0)
+    rows = [{"steps": 0, "used_mib": round((xfs_used(s) - used0) / 2**20, 1), "unique_mib": round(unique / 2**20, 1)}]
+    for i in range(1, n + 1):
+        # small, agent-like edits: append a line, rewrite a small file
+        st, _ = run(s, f"echo step{i} $RANDOM >> /root/notes.txt; head -c 4096 /dev/urandom > /root/scratch.bin")
+        unique += s.unique_bytes(st.id)
+        if i % 10 == 0:
+            rows.append({"steps": i, "used_mib": round((xfs_used(s) - used0) / 2**20, 1),
+                         "unique_mib": round(unique / 2**20, 1)})
+            print("  ", rows[-1])
+    write_csv(os.path.join(OUT, "growth.csv"), rows)
+    write_csv(os.path.join(OUT, "growth_steps.csv"), [asdict(x) for x in s.state.steps])
+    s.destroy()
+    return rows
+
+
+def main():
+    what = sys.argv[1] if len(sys.argv) > 1 else "all"
+    os.makedirs(OUT, exist_ok=True)
+    summary = {}
+    if what in ("scenarios", "all"):
+        summary["scenarios"] = scenarios()
+    if what in ("memsweep", "all"):
+        summary["memsweep"] = memsweep()
+    if what in ("growth", "all"):
+        summary["growth"] = growth()
+    if what in ("epochsweep", "all"):
+        summary["epochsweep"] = epochsweep()
+    with open(os.path.join(OUT, "summary.json"), "w") as f:
+        json.dump(summary, f, indent=1, default=str)
+    print("results in", OUT)
+
+
+if __name__ == "__main__":
+    main()
