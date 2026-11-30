@@ -30,6 +30,8 @@ def main(argv=None):
     sp = sub.add_parser("start", help="boot a VM and take the base (Full) snapshot as step 0")
     sp.add_argument("--mem", type=int, default=512, help="guest memory in MiB")
     sp.add_argument("--vcpus", type=int, default=2)
+    sp.add_argument("--channel", choices=["vsock", "ssh"],
+                    help="how commands reach the guest (default: vsock if the guest agent is installed)")
     se = sub.add_parser("exec", help="run a command in the guest, then checkpoint")
     se.add_argument("cmd")
     se.add_argument("--timeout", type=float)
@@ -58,8 +60,8 @@ def main(argv=None):
     s = Session(a.session)
     with s.lock():
         if a.op == "start":
-            st = s.start(mem_mib=a.mem, vcpus=a.vcpus)
-            print(f"step 0 ready (Full snapshot, guest stopped {st.stopped_ms:.1f} ms)")
+            st = s.start(mem_mib=a.mem, vcpus=a.vcpus, channel=a.channel)
+            print(f"step 0 ready over {s.state.channel} (Full snapshot, guest stopped {st.stopped_ms:.1f} ms)")
         elif a.op == "exec":
             st, out = s.exec(a.cmd, timeout=a.timeout, epoch_ms=a.epoch_ms, cache_cap_mb=a.cache_cap)
             sys.stdout.write(out)
@@ -68,15 +70,15 @@ def main(argv=None):
                   f"dirtyMem={_mb(st.dirty_mem_bytes)} diskChg={_mb(st.disk_changed_bytes)}", file=sys.stderr)
             return st.exit_code or 0
         elif a.op == "peek":
-            r = s.ssh(a.cmd)
-            sys.stdout.write(r.stdout + r.stderr)
-            return r.returncode
+            rc, out = s.guest_run(a.cmd)
+            sys.stdout.write(out)
+            return rc
         elif a.op == "log":
             print_log(s)
         elif a.op in ("goto", "undo"):
             rec = s.goto(a.step) if a.op == "goto" else s.undo()
             print(f"now at step {rec['to']} (restore {rec['total_ms']:.0f} ms: "
-                  f"load {rec['load_ms']:.1f} ms, ssh ready {rec['ssh_ready_ms']:.0f} ms)")
+                  f"load {rec['load_ms']:.1f} ms, guest ready {rec['ready_ms']:.0f} ms)")
             if rec["external_effects_kept"]:
                 print(f"warning: steps {rec['external_effects_kept']} sent data outside the VM; "
                       "whatever they did out there was not rolled back", file=sys.stderr)

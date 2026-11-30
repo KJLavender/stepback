@@ -5,6 +5,8 @@
     python3 bench/run_bench.py growth      # storage used after 10..100 steps
     python3 bench/run_bench.py epochsweep  # final / max pause vs intra-step epoch interval
     python3 bench/run_bench.py cachecap    # dirty memory vs guest memory.high cap
+    python3 bench/run_bench.py heavysize   # heavy steps vs guest RAM size
+    python3 bench/run_bench.py channel     # agent-visible wait: SSH vs vsock, sync vs background
     python3 bench/run_bench.py all
 
 Writes CSV/JSON into bench/results/<timestamp>/.
@@ -59,8 +61,9 @@ def xfs_used(s, settle=True):
 def write_csv(path, rows):
     if not rows:
         return
+    fields = list(dict.fromkeys(k for r in rows for k in r))  # rows may have different keys
     with open(path, "w", newline="") as f:
-        w = csv.DictWriter(f, fieldnames=list(rows[0].keys()))
+        w = csv.DictWriter(f, fieldnames=fields)
         w.writeheader()
         w.writerows(rows)
 
@@ -246,6 +249,57 @@ def heavysize(sizes=(256, 512, 1024), reps=2, workloads=("apt-gcc", "dd-write"))
     return rows
 
 
+def channel(steps=15, restores=5, think_s=1.0):
+    """What the agent waits for per step and per rollback: SSH vs vsock, sync vs background follow-up.
+
+    think_s stands in for the LLM's turn between tool calls; background work
+    can only overlap with something.
+    """
+    rows, summary = [], []
+    for ch, asyn in (("ssh", False), ("vsock", False), ("vsock", True)):
+        name = f"{ch}-{'async' if asyn else 'sync'}"
+        print(f"== {name}")
+        s = Session(f"bench-ch-{name}")
+        s.destroy()
+        s = Session(f"bench-ch-{name}")
+        s.async_finish = asyn
+        s.start(channel=ch)
+        sts = []
+        for i in range(steps):
+            time.sleep(think_s)
+            st, _ = s.exec(f"echo {i} $RANDOM >> /root/notes.txt; tail -1 /root/notes.txt")
+            sts.append(st)
+        s.finish_pending()
+        sts = [s.step(x.id) for x in sts][2:]  # skip warm-up steps
+        recs = []
+        for i in range(restores):
+            time.sleep(think_s)
+            recs.append(s.goto(1 + i % 5))
+        for x in sts:
+            rows.append({"config": name, "kind": "step", "id": x.id, "exec_ms": round(x.exec_ms, 1),
+                         "checkpoint_ms": round(x.checkpoint_ms, 1), "stopped_ms": round(x.stopped_ms, 1),
+                         "bg_wait_ms": round(x.bg_wait_ms, 1), "dirty_mib": round(x.dirty_mem_bytes / 2**20, 2)})
+        for r in recs:
+            rows.append({"config": name, "kind": "restore", "id": r["to"], "total_ms": round(r["total_ms"], 1),
+                         "load_ms": round(r["load_ms"], 1), "ready_ms": round(r["ready_ms"], 1),
+                         "bg_wait_ms": round(r["bg_wait_ms"], 1)})
+        med = lambda xs: round(statistics.median(xs), 1)
+        row = {"config": name,
+               "exec_ms": med([x.exec_ms for x in sts]),
+               "checkpoint_ms": med([x.checkpoint_ms for x in sts]),
+               "agent_wait_ms": med([x.exec_ms + x.checkpoint_ms for x in sts]),
+               "stopped_ms": med([x.stopped_ms for x in sts]),
+               "dirty_mib": round(statistics.median(x.dirty_mem_bytes for x in sts) / 2**20, 2),
+               "restore_ms": med([r["total_ms"] for r in recs]),
+               "restore_ready_ms": med([r["ready_ms"] for r in recs])}
+        print("  ", row)
+        summary.append(row)
+        s.destroy()
+    write_csv(os.path.join(OUT, "channel.csv"), summary)
+    write_csv(os.path.join(OUT, "channel_detail.csv"), rows)
+    return summary
+
+
 def growth(n=100):
     s = Session("bench-growth")
     s.destroy()
@@ -283,6 +337,8 @@ def main():
         summary["cachecap"] = cachecap()
     if what in ("heavysize", "all"):
         summary["heavysize"] = heavysize()
+    if what in ("channel", "all"):
+        summary["channel"] = channel()
     with open(os.path.join(OUT, "summary.json"), "w") as f:
         json.dump(summary, f, indent=1, default=str)
     print("results in", OUT)

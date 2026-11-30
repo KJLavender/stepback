@@ -3,7 +3,7 @@
 Layout under <data>/mnt/sessions/<name>/ (all on the reflink-capable XFS mount):
     state.json              step tree, head pointer, restore history
     live/rootfs.ext4        the disk the running VM uses
-    run/                    fc.sock, fc.log, console.log, fc.pid
+    run/                    fc.sock, v.sock (vsock), fc.log, console.log, fc.pid
     steps/<id>/vmstate      Firecracker device/vCPU state
     steps/<id>/mem          full guest memory (step 0: Full snapshot;
                             later steps: reflink of parent mem + rebased diff)
@@ -12,6 +12,14 @@ Layout under <data>/mnt/sessions/<name>/ (all on the reflink-capable XFS mount):
 Checkpoint = state *after* a command. Step 0 is the freshly booted VM.
 goto N always restores from a fully materialized memory file, so restore cost
 does not grow with the number of steps.
+
+A checkpoint has a short critical part (pause, snapshot, disk reflink, resume)
+and a longer follow-up (measure, build the step's memory file, flush). With
+async_finish the follow-up runs in a background thread while the agent thinks
+about its next move; the next checkpoint or goto waits for it first.
+
+Commands reach the guest over vsock (guest_agent.py) when the base rootfs has
+the agent installed, otherwise over SSH.
 """
 import fcntl
 import json
@@ -26,6 +34,7 @@ from dataclasses import dataclass, field, asdict
 
 from . import diskstat
 from .fcapi import FirecrackerAPI
+from .vsock import VsockChannel
 
 FICLONE = 0x40049409
 
@@ -108,6 +117,10 @@ class Step:
     epoch_stop_total_ms: float = 0.0
     cache_cap_mb: int = 0
     pre_flush_ms: float = 0.0  # host fdatasync of the live disk before pausing (guest still running)
+    bg_wait_ms: float = 0.0    # waiting for the previous step's follow-up work before this checkpoint
+    checkpoint_ms: float = 0.0  # command finished -> checkpoint returned (what the caller waits for)
+    pending: bool = False      # follow-up work (memory file, measurements) not done yet
+    pending_diffs: list = field(default_factory=list)
     snapshot_type: str = "Diff"
 
 
@@ -115,8 +128,10 @@ class Step:
 class State:
     mem_mib: int = 512
     vcpus: int = 2
+    channel: str = "ssh"  # how commands reach the guest: "vsock" or "ssh"
     head: int | None = None
     next_id: int = 0
+    carry_diffs: list = field(default_factory=list)  # epoch diffs the next checkpoint must apply
     steps: list = field(default_factory=list)
     restores: list = field(default_factory=list)
 
@@ -130,10 +145,16 @@ class Session:
         self.live_disk = os.path.join(self.root, "live", "rootfs.ext4")
         self.run = os.path.join(self.root, "run")
         self.sock = os.path.join(self.run, "fc.sock")
+        self.vsock_path = os.path.join(self.run, "v.sock")
         self.key = os.path.join(self.base, "id_ed25519")
         self.state_path = os.path.join(self.root, "state.json")
         self.api = FirecrackerAPI(self.sock)
+        self.vsock = VsockChannel(self.vsock_path)
         self.state = self._load_state()
+        self.async_finish = False  # run checkpoint follow-up work in a background thread
+        self._bg = None
+        self._bg_error = None
+        self._mu = threading.RLock()
 
     # ---- persistence -----------------------------------------------------
     def _load_state(self):
@@ -146,11 +167,22 @@ class Session:
         return st
 
     def save(self):
-        raw = asdict(self.state)
-        tmp = self.state_path + ".tmp"
-        with open(tmp, "w") as f:
-            json.dump(raw, f, indent=1)
-        os.replace(tmp, self.state_path)
+        with self._mu:
+            raw = asdict(self.state)
+            tmp = self.state_path + f".tmp{threading.get_ident()}"
+            with open(tmp, "w") as f:
+                json.dump(raw, f, indent=1)
+            os.replace(tmp, self.state_path)
+
+    @contextmanager
+    def _bg_lock(self):
+        """Held while a step's follow-up work runs, across threads and processes."""
+        with open(os.path.join(self.root, ".bg.lock"), "w") as f:
+            fcntl.flock(f, fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(f, fcntl.LOCK_UN)
 
     @contextmanager
     def lock(self):
@@ -241,8 +273,9 @@ class Session:
                                "(all sessions share one tap device)")
         self.kill_fc()
         os.makedirs(self.run, exist_ok=True)
-        if os.path.exists(self.sock):
-            os.unlink(self.sock)
+        for p in (self.sock, self.vsock_path):  # Firecracker binds both and fails if they exist
+            if os.path.exists(p):
+                os.unlink(p)
         console = open(os.path.join(self.run, "console.log"), "ab")
         proc = subprocess.Popen(
             [os.path.join(self.bin, "firecracker"), "--api-sock", self.sock,
@@ -299,10 +332,36 @@ class Session:
             time.sleep(0.2)
         raise TimeoutError("guest SSH did not come up")
 
+    def guest_run(self, cmd, timeout=None):
+        """Run cmd as root in the guest; returns (exit_code, output). 124 on timeout."""
+        if self.state.channel == "vsock":
+            return self.vsock.run(cmd, timeout=timeout)
+        try:
+            r = self.ssh(cmd, timeout=timeout)
+            return r.returncode, r.stdout + r.stderr
+        except subprocess.TimeoutExpired as e:
+            out = e.stdout.decode(errors="replace") if isinstance(e.stdout, bytes) else (e.stdout or "")
+            return 124, f"timeout after {timeout}s\n{out}"
+
+    def wait_guest(self, timeout=60.0):
+        if self.state.channel == "vsock":
+            self.vsock.ping(retry_for=timeout)
+        else:
+            self.wait_ssh(timeout)
+
+    @staticmethod
+    def has_guest_agent(base):
+        return os.path.exists(os.path.join(base, "guest-agent.sha256"))
+
     # ---- lifecycle -------------------------------------------------------
-    def start(self, mem_mib=512, vcpus=2):
+    def start(self, mem_mib=512, vcpus=2, channel=None):
         if self.state.steps:
             raise RuntimeError(f"session already exists at {self.root}; run `destroy` first")
+        channel = channel or os.environ.get("STEPBACK_CHANNEL") or (
+            "vsock" if self.has_guest_agent(self.base) else "ssh")
+        if channel == "vsock" and not self.has_guest_agent(self.base):
+            raise RuntimeError("vsock needs the guest agent; run scripts/install-guest-agent.sh")
+        self.state.channel = channel
         os.makedirs(os.path.dirname(self.live_disk), exist_ok=True)
         os.makedirs(os.path.join(self.root, "steps"), exist_ok=True)
         # XFS preallocates 128 KiB of CoW space per write into a shared extent by
@@ -319,20 +378,30 @@ class Session:
         api.put("/drives/rootfs", {"drive_id": "rootfs", "path_on_host": self.live_disk,
                                    "is_root_device": True, "is_read_only": False})
         api.put("/network-interfaces/net1", {"iface_id": "net1", "guest_mac": GUEST_MAC, "host_dev_name": TAP})
+        if channel == "vsock":
+            api.put("/vsock", {"guest_cid": 3, "uds_path": self.vsock_path})
         api.put("/actions", {"action_type": "InstanceStart"})
-        self.wait_ssh()
-        self.ssh(f"ip route add default via {HOST_IP} dev eth0 2>/dev/null; "
-                 "printf 'nameserver 8.8.8.8\\noptions single-request-reopen\\n' > /etc/resolv.conf; sync")
+        self.wait_guest()
+        self.guest_run(f"ip route add default via {HOST_IP} dev eth0 2>/dev/null; "
+                       "printf 'nameserver 8.8.8.8\\noptions single-request-reopen\\n' > /etc/resolv.conf; sync")
         self.state.mem_mib, self.state.vcpus = mem_mib, vcpus
         return self.checkpoint(cmd="<boot>", snapshot_type="Full")
 
-    def epoch_snapshot(self, sid, k):
+    def epoch_snapshot(self):
         """Intra-step epoch: drain dirty pages into a memory-only diff while the command runs.
 
         These diffs are never restored on their own; they are rebased into the
-        step's memory before the final diff, so only the final pause has to
+        next step's memory before its final diff, so only the final pause has to
         cover pages dirtied since the last epoch.
+
+        Every diff snapshot also clears Firecracker's dirty bitmap. A diff that
+        is not applied to the next step therefore leaves that step's memory
+        silently wrong (we saw the restored guest kernel panic). So the path is
+        recorded in the session state right away, and the next checkpoint
+        always consumes every recorded diff, even if the command failed.
         """
+        sid = self.state.next_id
+        k = len(self.state.carry_diffs)
         d = self.step_dir(sid)
         os.makedirs(d, exist_ok=True)
         path = os.path.join(d, f"epoch-{k:04d}.diff")
@@ -340,10 +409,32 @@ class Session:
         self.api.pause()
         self.api.snapshot_create("Diff", os.path.join(d, f"epoch-{k:04d}.vmstate"), path, sync=False)
         self.api.resume()
-        return path, now_ms() - t0
+        stop = now_ms() - t0
+        with self._mu:
+            self.state.carry_diffs.append(path)
+        self.save()
+        self.vsock.reset_connections()  # the snapshot reset the guest's vsock; reconnect now
+        return stop
+
+    def _drop_carry(self):
+        """The running VM is being replaced, so its unapplied epoch diffs are meaningless."""
+        for p in self.state.carry_diffs:
+            for f in (p, p[:-len(".diff")] + ".vmstate"):
+                if os.path.exists(f):
+                    os.unlink(f)
+        with self._mu:
+            self.state.carry_diffs = []
+        self.save()
 
     def checkpoint(self, cmd, exit_code=None, output_tail="", exec_ms=0.0, snapshot_type="Diff", egress_bytes=0,
-                   epoch_diffs=(), epoch_stops=(), cache_cap_mb=0):
+                   epoch_stops=(), cache_cap_mb=0):
+        tc = now_ms()
+        # The previous step's follow-up writes to the same loop-mounted XFS; if it
+        # were still running, Firecracker's fsync during the pause would flush it.
+        tw = now_ms()
+        self.finish_pending()
+        bg_wait_ms = now_ms() - tw
+
         sid = self.state.next_id
         parent = self.state.head
         d = self.step_dir(sid)
@@ -373,31 +464,69 @@ class Session:
         t3 = now_ms()
         self.api.resume()
         t4 = now_ms()
+        epoch_diffs = list(self.state.carry_diffs)
+        if snapshot_type == "Full" and epoch_diffs:
+            raise RuntimeError("unapplied epoch diffs before a Full snapshot")
 
         st = Step(id=sid, parent=parent, cmd=cmd, exit_code=exit_code, output_tail=output_tail,
                   created_at=time.time(), exec_ms=exec_ms, snapshot_type=snapshot_type, egress_bytes=egress_bytes,
-                  cache_cap_mb=cache_cap_mb, pre_flush_ms=pre_flush_ms,
-                  pause_ms=t1 - t0, snap_ms=t2 - t1, disk_ms=t3 - t2, resume_ms=t4 - t3, stopped_ms=t4 - t0)
+                  cache_cap_mb=cache_cap_mb, pre_flush_ms=pre_flush_ms, bg_wait_ms=bg_wait_ms,
+                  pause_ms=t1 - t0, snap_ms=t2 - t1, disk_ms=t3 - t2, resume_ms=t4 - t3, stopped_ms=t4 - t0,
+                  epochs=len(epoch_diffs), epoch_stop_max_ms=max(epoch_stops, default=0.0),
+                  epoch_stop_total_ms=sum(epoch_stops),
+                  pending=True, pending_diffs=[*epoch_diffs, mem_out] if parent is not None else [])
+        with self._mu:
+            self.state.steps.append(st)
+            self.state.head = sid
+            self.state.next_id = sid + 1
+            self.state.carry_diffs = []  # now owned by st.pending_diffs
+        self.save()
 
-        # ---- off the guest's critical path ----
-        st.dirty_mem_bytes = diskstat.data_bytes(mem_out)
-        st.epochs = len(epoch_diffs)
-        st.epoch_dirty_bytes = sum(diskstat.data_bytes(p) for p in epoch_diffs)
-        st.epoch_stop_max_ms = max(epoch_stops, default=0.0)
-        st.epoch_stop_total_ms = sum(epoch_stops)
-        if parent is not None:
-            st.disk_changed_bytes = diskstat.changed_bytes(disk, os.path.join(self.step_dir(parent), "disk.ext4"))
+        if self.async_finish:
+            self._bg_error = None
+            self._bg = threading.Thread(target=self._finish_bg, args=(st,), name=f"finish-{sid}")
+            self._bg.start()  # not a daemon: interpreter exit waits for it, so no half-built step
+        else:
+            with self._bg_lock():
+                self._finish(st)
+        st.checkpoint_ms = now_ms() - tc
+        self.save()
+        return st
+
+    def _finish_bg(self, st):
+        try:
+            with self._bg_lock():
+                self._finish(st)
+        except BaseException as e:  # surfaced by the next wait_bg()
+            self._bg_error = e
+
+    def _finish(self, st):
+        """Follow-up work for a step: measure it, build its full memory file, flush.
+
+        Safe to run again after a crash: the memory file is rebuilt from the
+        parent's file and diffs are deleted only after all of them are applied.
+        """
+        d = self.step_dir(st.id)
+        mem = os.path.join(d, "mem")
+        diffs = list(st.pending_diffs)
+        vals = {"dirty_mem_bytes": diskstat.data_bytes(diffs[-1] if diffs else mem)}
+        if len(diffs) > 1:
+            vals["epoch_dirty_bytes"] = sum(diskstat.data_bytes(p) for p in diffs[:-1])
+        if st.parent is not None:
+            pd = self.step_dir(st.parent)
+            vals["disk_changed_bytes"] = diskstat.changed_bytes(os.path.join(d, "disk.ext4"),
+                                                                os.path.join(pd, "disk.ext4"))
             t5 = now_ms()
-            reflink(os.path.join(self.step_dir(parent), "mem"), mem)
-            for diff in [*epoch_diffs, mem_out]:  # order matters: oldest first
+            reflink(os.path.join(pd, "mem"), mem)
+            for diff in diffs:  # order matters: oldest first
                 subprocess.run([os.path.join(self.bin, "snapshot-editor"), "edit-memory", "rebase",
                                 "--memory-path", mem, "--diff-path", diff], check=True, capture_output=True)
+            for diff in diffs:
                 os.unlink(diff)
-            for p in epoch_diffs:
-                vs = p[:-len(".diff")] + ".vmstate"
-                if os.path.exists(vs):
+                vs = diff[:-len(".diff")] + ".vmstate"
+                if diff.endswith(".diff") and os.path.basename(diff).startswith("epoch-") and os.path.exists(vs):
                     os.unlink(vs)
-            st.materialize_ms = now_ms() - t5
+            vals["materialize_ms"] = now_ms() - t5
         # Firecracker always fsyncs the block device file during snapshot/create.
         # On a loop-mounted XFS that flush drags every dirty page of the image
         # with it, so flush now (guest is running) to keep the next pause short.
@@ -407,13 +536,31 @@ class Session:
             os.syncfs(fd) if hasattr(os, "syncfs") else os.sync()
         finally:
             os.close(fd)
-        st.flush_ms = now_ms() - t6
-
-        self.state.steps.append(st)
-        self.state.head = sid
-        self.state.next_id = sid + 1
+        vals["flush_ms"] = now_ms() - t6
+        with self._mu:
+            for k, v in vals.items():
+                setattr(st, k, v)
+            st.pending, st.pending_diffs = False, []
         self.save()
-        return st
+
+    def wait_bg(self):
+        if self._bg is not None:
+            self._bg.join()
+            self._bg = None
+        if self._bg_error is not None:
+            e, self._bg_error = self._bg_error, None
+            raise RuntimeError(f"background checkpoint work failed: {e}") from e
+
+    def finish_pending(self):
+        """Make sure every step's memory file is built (ours, another process's, or a crashed one's)."""
+        self.wait_bg()
+        if not any(s.pending for s in self.state.steps):
+            return
+        with self._bg_lock():  # waits for another process that may still be on it
+            self.state = self._load_state()
+            for s in self.state.steps:
+                if s.pending:
+                    self._finish(s)
 
     def exec(self, cmd, timeout=None, epoch_ms=0, cache_cap_mb=0):
         if self.state.head is None:
@@ -422,45 +569,49 @@ class Session:
             raise RuntimeError("VM is not running; run `goto <step>` to restore one")
         guest_cmd = wrap_cache_cap(cmd, cache_cap_mb) if cache_cap_mb > 0 else cmd
         eg0 = self.egress_bytes()
-        epoch_diffs, epoch_stops = [], []
-        t0 = now_ms()
-        proc = subprocess.Popen(self.ssh_argv(guest_cmd), stdin=subprocess.DEVNULL,
-                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        epoch_stops = []
         result = {}
-        reader = threading.Thread(target=lambda: result.update(out=proc.communicate()[0]), daemon=True)
-        reader.start()
-        deadline = None if timeout is None else time.monotonic() + timeout
+
+        def work():
+            try:
+                result["rc"], result["out"] = self.guest_run(guest_cmd, timeout=timeout)
+            except BaseException as e:
+                result["error"] = e
+
+        t0 = now_ms()
+        runner = threading.Thread(target=work, daemon=True)
+        runner.start()
         while True:
-            wait = None if epoch_ms <= 0 else epoch_ms / 1000.0
-            if deadline is not None:
-                left = max(0.0, deadline - time.monotonic())
-                wait = left if wait is None else min(wait, left)
-            reader.join(wait)
-            if not reader.is_alive():
-                rc = proc.returncode
+            runner.join(None if epoch_ms <= 0 else epoch_ms / 1000.0)
+            if not runner.is_alive():
                 break
-            if deadline is not None and time.monotonic() >= deadline:
-                proc.kill()
-                reader.join()
-                rc = 124
-                result["out"] = f"timeout after {timeout}s\n" + (result.get("out") or "")
-                break
-            path, stop = self.epoch_snapshot(self.state.next_id, len(epoch_diffs))
-            epoch_diffs.append(path)
-            epoch_stops.append(stop)
-        out = result.get("out") or ""
+            # memory-only epoch diffs must not race the previous step's follow-up work
+            self.finish_pending()
+            epoch_stops.append(self.epoch_snapshot())
         exec_ms = now_ms() - t0
         eg1 = self.egress_bytes()
-        st = self.checkpoint(cmd, exit_code=rc, output_tail=out[-2000:], exec_ms=exec_ms,
-                             egress_bytes=eg1 - eg0 if 0 <= eg0 <= eg1 else -1,
-                             epoch_diffs=epoch_diffs, epoch_stops=epoch_stops, cache_cap_mb=cache_cap_mb)
+        egress = eg1 - eg0 if 0 <= eg0 <= eg1 else -1
+        if "error" in result:
+            # The guest may have changed, and epoch diffs may exist: record a step
+            # anyway so nothing is lost, then report the failure.
+            err = result["error"]
+            self.checkpoint(cmd, exit_code=-1, output_tail=f"stepback error: {err}", exec_ms=exec_ms,
+                            egress_bytes=egress, epoch_stops=epoch_stops, cache_cap_mb=cache_cap_mb)
+            raise err
+        rc, out = result["rc"], result["out"]
+        st = self.checkpoint(cmd, exit_code=rc, output_tail=out[-2000:], exec_ms=exec_ms, egress_bytes=egress,
+                             epoch_stops=epoch_stops, cache_cap_mb=cache_cap_mb)
         return st, out
 
     def goto(self, sid):
+        tw = now_ms()
+        self.finish_pending()  # the target's memory file must be complete
+        bg_wait_ms = now_ms() - tw
         target = self.step(sid)
         d = self.step_dir(target.id)
         t0 = now_ms()
         self.kill_fc()
+        self._drop_carry()
         t1 = now_ms()
         reflink(os.path.join(d, "disk.ext4"), self.live_disk)
         t2 = now_ms()
@@ -469,14 +620,15 @@ class Session:
         t3 = now_ms()
         self.api.snapshot_load(os.path.join(d, "vmstate"), os.path.join(d, "mem"), resume=True)
         t4 = now_ms()
-        self.wait_ssh(timeout=30)
+        self.wait_guest(timeout=30)
         t5 = now_ms()
-        rec = {"to": sid, "from": self.state.head, "at": time.time(),
+        rec = {"to": sid, "from": self.state.head, "at": time.time(), "channel": self.state.channel,
                "external_effects_kept": self.undone_with_egress(self.state.head, sid),
-               "kill_ms": t1 - t0, "disk_ms": t2 - t1, "spawn_ms": t3 - t2,
-               "load_ms": t4 - t3, "ssh_ready_ms": t5 - t4, "total_ms": t5 - t0}
-        self.state.restores.append(rec)
-        self.state.head = sid
+               "bg_wait_ms": bg_wait_ms, "kill_ms": t1 - t0, "disk_ms": t2 - t1, "spawn_ms": t3 - t2,
+               "load_ms": t4 - t3, "ready_ms": t5 - t4, "total_ms": t5 - t0}
+        with self._mu:
+            self.state.restores.append(rec)
+            self.state.head = sid
         self.save()
         return rec
 
@@ -504,6 +656,10 @@ class Session:
         self.kill_fc()
 
     def destroy(self):
+        try:
+            self.wait_bg()
+        except RuntimeError:
+            pass  # deleting everything anyway
         self.kill_fc()
         if os.path.isdir(self.root):
             shutil.rmtree(self.root)

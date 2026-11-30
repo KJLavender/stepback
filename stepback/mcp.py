@@ -53,6 +53,9 @@ class Server:
 
     def session(self):
         s = Session(self.session_name)
+        # build each step's memory file in the background while the agent thinks;
+        # the next exec/goto waits for it (across Session objects via a file lock)
+        s.async_finish = os.environ.get("STEPBACK_ASYNC", "1") != "0"
         return s
 
     # ---- tools -------------------------------------------------------------

@@ -1,0 +1,37 @@
+task,id,parent,exit_code,exec_ms,stopped_ms,snap_ms,dirty_mem_bytes,disk_changed_bytes,egress_bytes,materialize_ms,cmd
+nginx,1,0,0,18544.980403000023,954.538971999893,924.0424859998748,355217408,228806656,514449,631.8290950000519,export DEBIAN_FRONTEND=noninteractive; (apt-get update -q && apt-get install -y -q nginx curl) >/tmp/apt.log 2>&1; echo $?; tail -5 /tmp/apt.log; nginx -v; ss -ltnp; ls /etc/nginx/sites-enabled; ps -p 1 -o comm=
+nginx,2,1,0,374.63779600011185,77.01459599996451,45.6650110000046,34377728,0,0,255.3107880000025,"cat > /etc/nginx/sites-available/hello <<'EOF'
+server {
+    listen 8080;
+    listen [::]:8080;
+    root /var/www/hello;
+    index index.html;
+}
+EOF
+mkdir -p /var/www/hello && echo 'hello stepback' > /var/www/hello/index.html
+ln -sf /etc/nginx/sites-available/hello /etc/nginx/sites-enabled/hello
+nginx -t && systemctl enable nginx && systemctl restart nginx; systemctl is-active nginx; curl -si http://localhost:8080/"
+compare-and-rollback,2,1,0,123.38181200018153,23.966264999937266,16.124965999973938,15454208,143360,0,242.91054500010796,"ls -la /root; which python3 pip pip3; python3 --version; python3 -m pip --version; python3 -c ""import ujson"" ; python3 -c ""import orjson""; nproc; free -m"
+compare-and-rollback,3,2,0,45476.957674999954,743.5267950000707,642.6920209999662,498614272,801091584,1362513,552.241309999954,"export DEBIAN_FRONTEND=noninteractive; apt-get update -qq && apt-get install -y -qq python3-pip python3-venv >/dev/null && python3 -m venv /tmp/v && /tmp/v/bin/pip install -q ujson orjson && cat > /tmp/b.py <<'E'
+import time,ujson,orjson
+d=open('/root/big.json','rb').read()
+s=d.decode()
+r={'ujson':[],'orjson':[]}
+for i in range(15):
+    for n,f,x in (('ujson',ujson.loads,s),('orjson',orjson.loads,d)) if i%2 else (('orjson',orjson.loads,d),('ujson',ujson.loads,s)):
+        t=time.perf_counter(); o=f(x); r[n].append(time.perf_counter()-t); del o
+for n,v in r.items(): v.sort(); print(n,'min',v[0],'median',v[len(v)//2])
+E
+/tmp/v/bin/python /tmp/b.py"
+compare-and-rollback,4,3,0,33988.16879500006,238.95226399996318,172.1263569998555,222773248,491520,0,471.42156600020826,"cat > /tmp/c.py <<'E'
+import sys,time,gc,importlib
+m=importlib.import_module(sys.argv[1]); d=open('/root/big.json','rb').read()
+for g in (True,False):
+    gc.enable() if g else gc.disable()
+    v=[]
+    for i in range(25):
+        t=time.perf_counter(); o=m.loads(d); v.append(time.perf_counter()-t); del o
+    v.sort(); print(sys.argv[1],'gc',g,'min',v[0],'median',v[12])
+E
+for i in 1 2 3; do for m in ujson orjson; do /tmp/v/bin/python /tmp/c.py $m; done; done"
+compare-and-rollback,5,1,0,207.96805899986066,15.92586400010623,10.07819000002928,15437824,0,0,180.22111999988556,echo ujson > /root/answer.txt; cat /root/answer.txt; ls -la /root /tmp; python3 -m pip --version; dpkg -l python3-pip 2>&1 | tail -1

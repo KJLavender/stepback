@@ -14,16 +14,18 @@ stepback 是給 AI agent 沙盒用的「上一步」按鈕。agent 在 Firecrack
 - **磁碟**：VM 的磁碟映像放在 XFS 上，每一步用 reflink 複製一份。不管映像多大，大約都是 3～5 ms。
 - **一致性**：記憶體和磁碟是在同一次暫停裡存的。guest 還沒寫進磁碟的資料仍在 guest 的記憶體裡，所以會跟著記憶體 snapshot 一起存下來，不需要先在 guest 裡跑 sync。
 - **步驟是一棵樹**。倒回 step 3 之後再執行新指令，會長出新的分支，原本的 step 4、5 都還在。
+- **指令通道**：指令透過 vsock（host 和 VM 之間的虛擬 socket）送進 guest。guest 裡有一個小程式（`stepback/guest_agent.py`，由 `scripts/setup.sh` 裝進 rootfs），把每個指令當成一個工作來執行，輸出存在檔案裡。這樣設計是因為 Firecracker 每次拍 snapshot 都會重置所有 vsock 連線：host 只要重新連上、再查一次那個工作就好，指令本身會繼續跑。舊的 session，或沒裝這個小程式的 guest，會改用 SSH。
+- **背景整理**：一次 checkpoint 分成短的關鍵部分（暫停、snapshot、複製磁碟、恢復）和比較慢的後續工作（組出這一步的完整記憶體檔、量測、flush）。MCP server 會在 agent 思考下一步時，用背景執行緒做後續工作，下一次 checkpoint 或倒回之前會先等它做完。CLI 則還是當場做完，因為程式一結束就會關掉。
 - **步驟內的 epoch**（選用，`--epoch-ms`）：長時間的指令執行時，每隔固定時間先存一份只含記憶體的 diff。指令結束時，只剩最後一小段時間內改過的頁面要存，所以最後的暫停很短。這是 Remus 那類 checkpoint 系統的 epoch 概念，用在 agent 的單一步驟裡。
 - **暫停前先 flush**：Firecracker 在 VM 暫停期間一定會對磁碟檔做 fsync。stepback 會在暫停前、guest 還在跑的時候，先對磁碟檔做一次 `fdatasync`，讓暫停期間的 fsync 幾乎沒事可做。設定 `STEPBACK_PRE_FLUSH=0` 可以關掉。
 - **page cache 上限**（選用，`--cache-cap N`）：把指令放進 guest 裡的 cgroup 執行，並設定 `memory.high = N MiB`。重度指令的檔案快取會一直重複使用同一批頁面，不會擴散到整個 guest，所以 diff 會比較小（見下面「讓重度步驟變便宜」）。
-- **對外連線標記**：用 nftables 計數器（放在自己的獨立表格裡）記錄每一步有沒有往 VM 外面送資料（連到 host 的 SSH 不算）。倒回時如果跨過這種步驟，stepback 會提醒：它在遠端系統做的事沒有被復原。讀不到計數器時，一律當作這一步有連外。
+- **對外連線標記**：用 nftables 計數器（放在自己的獨立表格裡）記錄每一步有沒有往 VM 外面送資料（連到 host 的流量和 vsock 都不算）。倒回時如果跨過這種步驟，stepback 會提醒：它在遠端系統做的事沒有被復原。讀不到計數器時，一律當作這一步有連外。
 
 ## 需求
 
 - 有 KVM 的 Linux，或是有 `/dev/kvm` 的 Windows 11 + WSL2
 - root 權限（tap 網卡、loop mount、iptables、nftables 都需要）
-- Python 3.10 以上（只用標準函式庫）、`curl`、`ssh`、`nft`
+- host 上要有 Python 3.10 以上（只用標準函式庫），guest 裡要有 Python 3（Ubuntu rootfs 本身就有），另外還要 `curl`、`ssh`、`nft`
 
 ## 安裝
 
@@ -36,10 +38,12 @@ bash scripts/setup.sh
 
 WSL 重開之後 loop mount 會消失，要重新掛載：`mount -o loop /root/stepback-data/xfs.img /root/stepback-data/mnt`。
 
+如果你是在 guest 小程式出現之前裝好的，執行一次 `bash scripts/install-guest-agent.sh`，之後新開的 session 就會用 vsock。
+
 ## 用法
 
 ```bash
-./sb start                          # 開一台 VM（512 MiB、2 vCPU），存 step 0
+./sb start                          # 開一台 VM（512 MiB、2 vCPU），存 step 0（加 --channel ssh 可不用 vsock）
 ./sb exec "pip install X"           # 執行指令，然後存一步
 ./sb exec --epoch-ms 100 "make"     # 同上，加上步驟內 epoch
 ./sb exec --cache-cap 128 "apt-get install -y gcc"   # 同上，page cache 上限 128 MiB
@@ -63,14 +67,15 @@ WSL 重開之後 loop mount 會消失，要重新掛載：`mount -o loop /root/s
 claude mcp add stepback -- wsl -u root -e /mnt/c/<repo 路徑>/sb mcp
 ```
 
-設定 `STEPBACK_EPOCH_MS` 或 `STEPBACK_CACHE_CAP_MB`，就能讓 MCP 呼叫也使用 epoch 或 page cache 上限。
+設定 `STEPBACK_EPOCH_MS` 或 `STEPBACK_CACHE_CAP_MB`，就能讓 MCP 呼叫也使用 epoch 或 page cache 上限。設定 `STEPBACK_ASYNC=0` 的話，MCP server 會等每次 checkpoint 全部做完才回覆。
 
 ## 測試與 benchmark
 
 ```bash
 python3 -m unittest discover -s tests     # 不用開 VM（diskstat 測試需要 XFS mount）
 python3 tests/mcp_e2e.py                   # 用真的 VM 測 MCP server
-python3 bench/run_bench.py all             # scenarios、memsweep、growth、epochsweep、cachecap、heavysize
+python3 tests/vm_e2e.py                    # vsock 上的 epoch、失敗的指令、背景整理、倒回後的資料完整性
+python3 bench/run_bench.py all             # scenarios、memsweep、growth、epochsweep、cachecap、heavysize、channel
 python bench/agent_run.py                  # 讓真的 agent 跑 10 題（在 Windows 端執行，需要 `claude`）
 ```
 
@@ -81,6 +86,8 @@ python bench/agent_run.py                  # 讓真的 agent 跑 10 題（在 Wi
 ## 結果
 
 下面的數字來自同一台機器（16 執行緒、15.5 GB RAM、WSL2），是在巢狀虛擬化、XFS 放在 loop 裝置上的情況下量的。請把它們當相對數字看，不是絕對效能。
+
+這一節和「讓重度步驟變便宜」裡的數字，都是用 SSH 通道、後續工作當場做完的情況下量的。改用 vsock 和背景整理之後的變化，請看下面的「等得更少」。
 
 **破壞性指令，然後倒回**，四個情境都通過：
 
@@ -155,16 +162,35 @@ python bench/agent_run.py                  # 讓真的 agent 跑 10 題（在 Wi
 
 原始資料：`bench/results/20261128-224247`（上限 256～64）、`20261128-231825`（上限 × flush）、`20261128-232419`（guest 大小）。
 
+## 等得更少：vsock 和背景整理
+
+agent 每一步實際要等什麼？要等指令的往返時間，再加上 checkpoint。我們在 512 MiB 的 guest 裡跑了 15 個小步驟（在檔案後面加一行），每步之間停 1 秒當作 agent 在思考，然後倒回 5 次。中位數：
+
+| 設定 | 指令往返 | checkpoint | agent 每步要等 | VM 暫停 | 每步 dirty | 倒回 |
+|---|---|---|---|---|---|---|
+| SSH、當場做完（之前） | 153 ms | 421 ms | 576 ms | 13.6 ms | 9.2 MB | 454 ms |
+| vsock、當場做完 | 10 ms | 389 ms | 399 ms | 11.3 ms | 5.0 MB | 175 ms |
+| vsock、背景整理 | 10 ms | 17 ms | **27 ms** | 11.1 ms | 4.9 MB | 209 ms |
+
+- vsock 省掉 SSH 的握手：指令往返從約 150 ms 降到約 10 ms。倒回時也不用再等約 330 ms 讓 SSH 重新連上，snapshot 載入後 60～100 ms guest 小程式就會回應。
+- 背景整理把組記憶體檔和 flush 從 agent 的等待時間裡拿掉了。agent 現在只要等暫停本身，加上暫停前的 flush。
+- 少了 sshd，一個小步驟弄髒的 guest 記憶體從約 9 MB 降到約 5 MB。
+
+另外用真的 agent 跑了兩題（nginx 和倒回那題），在 vsock＋背景整理下也都通過（`bench/results/agent-20261201-024305-sonnet/`）。每次在 agent 送出下一個指令之前，後續工作都已經做完了，所以下一次 checkpoint 從來不用等它。
+
+原始資料：`bench/results/20261201-024128`。
+
 ## 學到的事
 
 1. **暫停時間取決於這一步改了多少記憶體，跟 VM 有多大無關。** 小指令讓 guest 停 13～15 ms，guest 是 256 MB 或 2 GB 都一樣。
-2. **在 VM 層級，沒有一步是「乾淨」的。** 連 `true` 都會改到約 9 MB 的 guest 記憶體，來自 sshd fork、建程序和 kernel 本身的活動。「沒改東西就不存」在程序層級可行（見下面的 Crab），但對整台 VM 的記憶體不適用。
+2. **在 VM 層級，沒有一步是「乾淨」的。** 連 `true` 透過 SSH 執行都會改到約 9 MB 的 guest 記憶體，來自 sshd fork、建程序和 kernel 本身的活動；透過 vsock 則約 5 MB。「沒改東西就不存」在程序層級可行（見下面的 Crab），但對整台 VM 的記憶體不適用。
 3. **磁碟變動會晚到。** guest 會把寫入先放在 page cache，所以某一步的磁碟變動常常幾步之後才出現，或要等到 `sync`。這不影響一致性，因為 page cache 在記憶體 snapshot 裡。只是除非 guest 有 flush，不然每步的磁碟數字會失真。
 4. **epoch 可以把暫停從指令結束時移開。** 間隔設 100～200 ms 時，重度指令結束後的暫停從約 540 ms 降到約 11 ms，最長的單次暫停也降到約 90～120 ms。代價是暫停總和變多、指令變慢，因為同一頁被重複寫的話會被重複複製。這就是 epoch 長度的經典取捨。
 5. **兩個儲存上的坑。** 第一，Firecracker 建 snapshot 時一定會對磁碟檔做 fsync。XFS 放在 loop 裝置上時，這個 fsync 會把整個映像檔的髒頁全部寫出去，所以暫停時間從 9 ms 一路長到 180 ms，直到改成每步之後主動 flush 才解決。第二，XFS 預設會替每個分散的 4 KB 寫入預留 128 KB 的寫時複製空間，讓每步佔掉約 46 MB 而不是 9 MB，直到把 `cowextsize` 設成 4 KB 才正常。
-6. **還原時間大部分花在重新連線。** 載入 snapshot 只要 11～15 ms，剩下約 400 ms 是重開 Firecracker 和等 SSH。改用 vsock 可以省掉大部分。
+6. **還原時間原本大部分花在重新連線。** 載入 snapshot 只要 11～15 ms。用 SSH 時，剩下約 400 ms 是重開 Firecracker 和等 SSH。改用 vsock 後，倒回約 175～210 ms，主要花在關掉舊的 Firecracker 程序、啟動新的。
 7. **真的 agent 走的步數少、每步很大。** Sonnet 常常一個指令就把安裝、設定、測試全部做完。每個指令只存一次的話，沒辦法倒回到這種大步驟的中間。
 8. **重度步驟大多是 guest 的 page cache，再加上磁碟的 fsync。** 事後才丟掉快取沒有用，因為 Firecracker 還是會把所有 dirty 過的頁面存下來。用 guest 的 cgroup 限制 page cache，能讓 dirty 量保持在小範圍；在暫停前先由 host flush，能把磁碟 fsync 移出暫停。兩者一起用，寫入 300 MB 的暫停從 685 ms 降到 55 ms，apt 安裝從 585 ms 降到 261 ms。
+9. **遺失一張 diff，會讓某一步在沒有任何警告的情況下壞掉。** 每拍一次 diff snapshot，Firecracker 就會清空 dirty bitmap。有一次測試中，指令在拍了幾張 epoch diff 之後失敗，這些 diff 沒有被套用到任何一步。結果下一步的記憶體變成新舊頁面混在一起，還原後 guest kernel 在 vsock 驅動裡 panic，而 host 這邊完全沒有察覺。現在還沒套用的 diff 會記在 session 狀態裡，下一次 checkpoint 一定要全部套用，即使指令失敗也一樣。`tests/vm_e2e.py` 涵蓋這個情況；我們刻意把舊行為放回去時，這個測試確實失敗了。
 
 ## 相關研究
 
@@ -182,7 +208,8 @@ stepback 用的是單純的 Firecracker snapshot 倒回整台 VM，並量測這�
 ## 限制
 
 - 對外連線的效果只會被標記，不會被復原。
-- 同時只能跑一台 VM，指令透過 SSH 傳送。
+- 同時只能跑一台 VM。
+- guest 小程式會以 root 執行任何送來的指令，而且沒有驗證。host 上任何能打開該 session `v.sock` 的程式，都能在 guest 裡執行指令。
 - Firecracker 的 incremental（diff）snapshot 在上游仍是 developer preview。
 - 數字來自 WSL2 巢狀虛擬化和 loop 裝置上的 XFS，沒有在實體 Linux 上驗證過。
 - 舊步驟不會被自動清除。

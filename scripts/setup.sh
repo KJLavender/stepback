@@ -71,5 +71,6 @@ if [ ! -f "$BASE/rootfs.ext4" ]; then
     mkfs.ext4 -q -d "$tmp/root" -F "$BASE/rootfs.ext4"
     rm -rf "$tmp"
 fi
+bash "$(dirname "$0")/install-guest-agent.sh"
 ls -lh "$BASE"
 echo "setup done: $DATA"
