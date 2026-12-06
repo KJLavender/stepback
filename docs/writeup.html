@@ -1,0 +1,289 @@
+<title>stepback 量測筆記</title>
+<meta name="claude:viewport-fit-sides" content="cover">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=Noto+Sans+TC:wght@400;500;700;900&display=swap">
+<style>
+/* Layout: one reading column (~38em) with full-width figures; numbers set in mono like a terminal log. */
+:root {
+  --bg: #f5f7fa;
+  --surface: #ffffff;
+  --fg: #161a20;
+  --muted: #586172;
+  --rule: #d9dee6;
+  --accent: #1b64be;
+  --accent-soft: #e3eefb;
+  --bar: #257de0;
+  --track: #e8ecf2;
+  --warn: #b4441c;
+  --font-text: "Noto Sans TC", "PingFang TC", "Microsoft JhengHei", system-ui, sans-serif;
+  --font-mono: "IBM Plex Mono", ui-monospace, "SFMono-Regular", Consolas, monospace;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --bg: #111418; --surface: #181c22; --fg: #e6e9ee; --muted: #9aa3b1; --rule: #2b313a;
+    --accent: #6aabf1; --accent-soft: #1a2738; --bar: #338ced; --track: #232933; --warn: #f0875a;
+    color-scheme: dark;
+  }
+}
+:root[data-theme="dark"] {
+  --bg: #111418; --surface: #181c22; --fg: #e6e9ee; --muted: #9aa3b1; --rule: #2b313a;
+  --accent: #6aabf1; --accent-soft: #1a2738; --bar: #338ced; --track: #232933; --warn: #f0875a;
+  color-scheme: dark;
+}
+
+body {
+  background: var(--bg);
+  color: var(--fg);
+  font-family: var(--font-text);
+  font-size: 17px;
+  line-height: 1.8;
+  padding-left: max(16px, env(safe-area-inset-left, 0px));
+  padding-right: max(16px, env(safe-area-inset-right, 0px));
+}
+.page { max-width: 46rem; margin: 0 auto; padding-block: 3rem 5rem; display: grid; gap: 1.1rem; }
+.page > * { min-width: 0; margin: 0; }
+
+header { display: grid; gap: .6rem; padding-bottom: 1.6rem; border-bottom: 1px solid var(--rule); }
+.kicker { font-family: var(--font-mono); font-size: .8rem; letter-spacing: .06em; color: var(--muted); }
+h1 { font-size: clamp(1.9rem, 5vw, 2.6rem); line-height: 1.25; font-weight: 900; letter-spacing: -.01em; text-wrap: balance; margin: 0; }
+.lede { font-size: 1.08rem; color: var(--fg); margin: 0; }
+.meta { font-size: .88rem; color: var(--muted); margin: 0; }
+.meta code { font-size: .82rem; }
+
+h2 { font-size: 1.35rem; font-weight: 700; line-height: 1.4; margin-top: 1.8rem; text-wrap: balance; }
+h3 { font-size: 1.05rem; font-weight: 700; margin-top: .6rem; }
+p, li { text-wrap: pretty; }
+ul, ol { padding-left: 1.3rem; display: grid; gap: .35rem; }
+a { color: var(--accent); text-underline-offset: 3px; }
+a:focus-visible, button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 2px; }
+code, .num { font-family: var(--font-mono); font-size: .9em; }
+code { background: var(--accent-soft); padding: .05em .35em; border-radius: 3px; overflow-wrap: anywhere; }
+.num { font-variant-numeric: tabular-nums; }
+
+/* key numbers: a log-style list, not tiles */
+.keys { display: grid; gap: 0; border-top: 1px solid var(--rule); }
+.keys div { display: grid; grid-template-columns: minmax(7.5rem, 11rem) 1fr; gap: 1rem; padding: .7rem 0; border-bottom: 1px solid var(--rule); align-items: baseline; }
+.keys dt { font-family: var(--font-mono); font-variant-numeric: tabular-nums; font-size: 1.15rem; font-weight: 500; color: var(--accent); }
+.keys dd { margin: 0; font-size: .97rem; }
+@media (max-width: 520px) { .keys div { grid-template-columns: 1fr; gap: .1rem; } }
+
+/* tables */
+.table-wrap { overflow-x: auto; border: 1px solid var(--rule); border-radius: 6px; background: var(--surface); }
+table { border-collapse: collapse; width: 100%; font-size: .9rem; line-height: 1.6; }
+th, td { text-align: left; padding: .55rem .8rem; border-bottom: 1px solid var(--rule); vertical-align: top; }
+th { font-weight: 700; color: var(--muted); font-size: .8rem; letter-spacing: .03em; white-space: nowrap; }
+tr:last-child td { border-bottom: 0; }
+td.n { font-family: var(--font-mono); font-variant-numeric: tabular-nums; white-space: nowrap; }
+tr.ours td { background: var(--accent-soft); }
+
+/* figures */
+figure { display: grid; gap: .7rem; background: var(--surface); border: 1px solid var(--rule); border-radius: 6px; padding: 1.1rem 1.2rem 1rem; }
+figcaption { font-size: .85rem; color: var(--muted); line-height: 1.6; }
+.fig-title { font-weight: 700; font-size: .98rem; }
+
+/* horizontal bar chart: drawn to one linear scale per chart */
+.bars { display: grid; gap: .55rem; position: relative; }
+.bar-row { display: grid; grid-template-columns: minmax(8rem, 13rem) 1fr; gap: .8rem; align-items: center; }
+.bar-label { font-size: .88rem; line-height: 1.35; }
+.bar-track { position: relative; height: 1.5rem; display: flex; align-items: center; gap: .5rem; cursor: default; }
+.bar-fill { height: 100%; min-width: 2px; background: var(--bar); border-radius: 0 4px 4px 0; transition: opacity .15s; }
+.bar-val { font-family: var(--font-mono); font-variant-numeric: tabular-nums; font-size: .85rem; white-space: nowrap; }
+.bar-track:hover .bar-fill, .bar-track:focus-visible .bar-fill { opacity: .8; }
+.bar-axis { display: grid; grid-template-columns: minmax(8rem, 13rem) 1fr; gap: .8rem; font-family: var(--font-mono); font-size: .72rem; color: var(--muted); }
+/* the bar area is the track minus 4.5rem kept for the value label, so the axis stops at the same point */
+.bar-axis span:last-child { border-top: 1px solid var(--rule); padding-top: .2rem; display: flex; justify-content: space-between; margin-right: 4.5rem; }
+.bar-axis i { font-style: normal; }
+@media (max-width: 520px) { .bar-row, .bar-axis { grid-template-columns: 1fr; gap: .2rem; } .bar-axis span:first-child { display: none; } }
+.tip { position: fixed; z-index: 20; pointer-events: none; background: var(--fg); color: var(--bg); font-size: .8rem; line-height: 1.5; padding: .45rem .6rem; border-radius: 4px; max-width: 18rem; }
+
+/* checkpoint timeline (schematic) */
+.timeline { display: flex; flex-wrap: wrap; gap: 2px; font-size: .8rem; line-height: 1.4; }
+.seg { padding: .55rem .6rem; display: grid; gap: .15rem; min-width: 0; }
+.seg b { font-weight: 700; }
+.seg span { color: var(--muted); }
+.seg.run { flex: 3 1 9rem; background: var(--track); }
+.seg.flush { flex: 2 1 8rem; background: var(--track); }
+.seg.pause { flex: 1.4 1 7rem; background: var(--bar); color: #fff; }
+.seg.pause span { color: #fff; opacity: .85; }
+.seg.bg { flex: 3 1 10rem; background: repeating-linear-gradient(135deg, var(--track) 0 6px, transparent 6px 12px); border: 1px solid var(--rule); }
+.legend-note { font-size: .8rem; color: var(--muted); }
+
+.callout { border-left: 3px solid var(--warn); padding: .2rem 0 .2rem 1rem; }
+.callout p { margin: 0; }
+footer { border-top: 1px solid var(--rule); padding-top: 1.2rem; font-size: .88rem; color: var(--muted); display: grid; gap: .4rem; }
+@media (prefers-reduced-motion: reduce) { .bar-fill { transition: none; } }
+</style>
+
+<main class="page">
+  <header>
+    <div class="kicker">STEPBACK · FIRECRACKER v1.18.0 · 2026 年 12 月</div>
+    <h1>讓 AI agent 的沙盒每一步都能倒回，要付多少成本</h1>
+    <p class="lede">AI agent 在沙盒裡執行指令時，可能刪錯檔案、改壞設定、裝錯套件。stepback 會在每個指令執行完之後，把整台 Firecracker microVM（一種很小的虛擬機）的記憶體和磁碟存下來，之後可以倒回任何一步，檔案、套件和正在跑的程序都會回來。這篇整理我們實際量到的數字：每一步要付多少成本、哪些優化有效、哪些沒效，以及過程中踩到的坑。</p>
+    <p class="meta">所有數字都來自同一台機器：Windows 11 加 WSL2（16 執行緒、15.5 GB RAM），在巢狀虛擬化環境下執行，XFS 放在 loop 裝置上，guest 主要是 512 MiB。請把數字當成相對比較，不是絕對效能。程式與原始資料都在 <a href="https://github.com/KJLavender/stepback">github.com/KJLavender/stepback</a>。</p>
+  </header>
+
+  <h2>先講結論</h2>
+  <dl class="keys">
+    <div><dt>11–15 ms</dt><dd>一個小指令讓 VM 暫停的時間。guest 從 256 MB 加到 2 GB，數字幾乎不變，因為成本取決於這一步寫了多少記憶體，跟 VM 大小無關。</dd></div>
+    <div><dt>27 ms</dt><dd>改用 vsock 和背景整理之後，agent 每一步要等的時間。最早的做法要等 576 ms。</dd></div>
+    <div><dt>175–210 ms</dt><dd>倒回任何一步所需的時間。其中載入 snapshot 本身只要 11–15 ms，其餘大多花在關掉舊的 Firecracker 程序、啟動新的。</dd></div>
+    <div><dt>10 / 10</dt><dd>讓 Claude Code（Sonnet）在沙盒裡跑 10 個日常任務，兩輪都全部通過。整個過程中 VM 被暫停的時間，只占 agent 總時間的 0.7%。</dd></div>
+    <div><dt>0.5–0.8 s</dt><dd>少數重度步驟（主要是 apt 裝套件）的暫停時間，因為 guest 的 page cache 被下載的套件塞滿了。加上暫停前 flush 之後，中位數從 652 ms 降到 319 ms。</dd></div>
+  </dl>
+
+  <h2>怎麼存一步</h2>
+  <p>每個指令執行完，stepback 會短暫暫停 VM，用 Firecracker 的 diff snapshot 存下這一步寫過的記憶體頁面（Firecracker 從 KVM 的 dirty log 知道哪些頁面被寫過），同時用 XFS 的 reflink 複製磁碟映像。reflink 是一種共用資料區塊的複製方式，只有被改寫的區塊才會真的分開，所以不管映像多大，大約 3–5 ms 就完成。</p>
+  <p>記憶體和磁碟是在同一次暫停裡存的。guest 還沒寫進磁碟的資料仍在 guest 的記憶體裡，會跟著記憶體 snapshot 一起存下，所以不需要先在 guest 裡跑 sync。</p>
+  <p>VM 恢復執行之後，stepback 在背景替這一步組出一份完整的記憶體檔：先用 reflink 複製上一步的記憶體檔，再把這一步的 diff 套上去。這樣倒回任何一步都只要載入一個檔，不管已經走了幾步，速度都一樣。</p>
+
+  <figure aria-labelledby="tl-title">
+    <div class="fig-title" id="tl-title">一次 checkpoint 的時間線（示意圖，不按比例）</div>
+    <div class="timeline" role="img" aria-label="指令執行，暫停前 flush，VM 暫停約 11 毫秒做 diff snapshot 與複製磁碟，然後背景組出記憶體檔">
+      <div class="seg run"><b>指令執行</b><span>guest 在跑</span></div>
+      <div class="seg flush"><b>暫停前 flush 磁碟</b><span>guest 還在跑</span></div>
+      <div class="seg pause"><b>暫停 ≈ 11 ms</b><span>diff snapshot＋複製磁碟</span></div>
+      <div class="seg bg"><b>背景整理</b><span>組記憶體檔、量測、flush；agent 正在想下一步</span></div>
+    </div>
+    <figcaption>agent 只需要等前三段。背景整理會在下一次 checkpoint 或倒回之前做完；在真實 agent 的測試裡，它每次都在 agent 送出下一個指令之前就已經結束。</figcaption>
+  </figure>
+
+  <h2>agent 每一步要等多久</h2>
+  <p>我們跑了 15 個小步驟（在檔案後面加一行），每步之間停 1 秒，當作 agent 在思考，接著倒回 5 次。下圖是 agent 每一步要等的時間，也就是指令往返時間加上 checkpoint 時間的中位數。</p>
+
+  <figure aria-labelledby="c1-title">
+    <div class="fig-title" id="c1-title">agent 每步要等的時間（ms，中位數）</div>
+    <div class="bars" data-max="600" data-unit="ms">
+      <div class="bar-row" data-value="576" data-note="指令往返 153 ms＋checkpoint 421 ms；倒回 454 ms"><div class="bar-label">SSH，存檔整理當場做完</div></div>
+      <div class="bar-row" data-value="399" data-note="指令往返 10 ms＋checkpoint 389 ms；倒回 175 ms"><div class="bar-label">vsock，當場做完</div></div>
+      <div class="bar-row" data-value="27" data-note="指令往返 10 ms＋checkpoint 17 ms；倒回 209 ms"><div class="bar-label">vsock，背景整理</div></div>
+    </div>
+    <div class="bar-axis" aria-hidden="true"><span></span><span><i>0</i><i>200</i><i>400</i><i>600</i></span></div>
+    <figcaption>三種設定下，VM 每步暫停都在 11–14 ms 左右，差別在暫停以外的部分：SSH 的握手大約要 150 ms，在 agent 等待時組記憶體檔和 flush 大約要 380 ms。原始資料在 <code>bench/results/20261201-024128</code>。</figcaption>
+  </figure>
+
+  <h2>真的讓 agent 來用</h2>
+  <p>我們讓 Claude Code 以 print 模式執行，只給它 4 個沙盒 tool（執行、倒回一步、倒回到第 N 步、列出步驟），再請它完成 10 個日常任務：寫小程式、架 nginx、建 virtualenv、建 SQLite 資料庫、修 bug、分析 log、清理檔案、裝 gcc、設定 cron，還有一題要求它做完後把系統恢復原狀。兩輪都是 10 題全過，分別花了 0.14 和 0.11 美元。</p>
+  <ul>
+    <li><b>agent 走的步數比預期少很多。</b>兩輪各只有 16、17 步。Sonnet 常常把安裝、設定、測試塞在同一個指令裡。這表示每一步都很大，而倒回只能回到某一步做完的時候，沒辦法停在一個大指令的中間。</li>
+    <li><b>暫停時間分成兩群。</b>大部分步驟弄髒 11–28 MB 記憶體，暫停幾十 ms；用 apt 裝套件的步驟會弄髒 320–470 MB（整個 guest 才 512 MB），暫停 0.5–0.8 秒。整體來說，暫停時間 ≈ 7.6 ms ＋ 每 MiB dirty 記憶體 1.5 ms（相關係數 0.97）。</li>
+    <li><b>沒有任何一步是「乾淨」的。</b>在 VM 層級，連 <code>true</code> 都會弄髒 5–9 MB 記憶體，來自建立程序和 kernel 本身的活動。所以 Crab 那篇提出的「沒變就不存」，在程序層級可行，但不適用於整台 VM。</li>
+    <li><b>倒回那題，agent 自己用了倒回。</b>它裝了 pip 和兩個套件、量完速度後，自己呼叫倒回回到安裝之前，再寫入答案。它也轉告使用者：下載套件這個對外的動作沒有被復原。這句提醒來自 stepback 的對外流量標記。</li>
+  </ul>
+
+  <h2>有效的做法</h2>
+  <div class="table-wrap">
+    <table>
+      <thead><tr><th>做法</th><th>改善了什麼</th><th>數字</th></tr></thead>
+      <tbody>
+        <tr><td>每一步都組出完整記憶體檔（reflink＋套用 diff）</td><td>倒回時間不會隨步數變長</td><td class="n">載入 11–15 ms</td></tr>
+        <tr><td>暫停前先從 host flush 磁碟檔</td><td>把 Firecracker 暫停期間的 fsync 移到暫停之外</td><td class="n">重度步驟 652 → 319 ms</td></tr>
+        <tr><td>vsock 取代 SSH</td><td>指令往返、倒回時等 guest 就緒的時間</td><td class="n">150 → 10 ms<br>倒回 454 → ~190 ms</td></tr>
+        <tr><td>背景整理</td><td>agent 不用等組記憶體檔和 flush</td><td class="n">399 → 27 ms</td></tr>
+        <tr><td>步驟內 epoch（每 100 ms 先存一部分）</td><td>指令結束時的暫停</td><td class="n">538 → 11 ms</td></tr>
+        <tr><td>XFS <code>cowextsize</code> 設成 4 KB</td><td>每一步佔用的空間</td><td class="n">46 → 9 MB／步</td></tr>
+      </tbody>
+    </table>
+  </div>
+  <p>epoch 有代價：同一頁被重複寫入時會被複製好幾次，所以暫停的總時間反而變長（寫入 300 MB 時是 580 ms），指令也慢了約 50%。它適合不希望在指令結束時卡一下的情況，但不會讓總成本變少。</p>
+
+  <h2>沒效，或只在特定條件下有效</h2>
+  <ul>
+    <li><b>丟掉 guest 的快取，或讓 guest 回報空閒頁面。</b>Firecracker 會把 dirty bitmap 標記的每一頁都寫出去，而 balloon 裝置丟掉頁面時不會清掉這個標記，所以已經釋放的頁面還是會被存成全零。這點我們是讀 v1.18.0 的原始碼（<code>dump_dirty</code>、<code>discard_range</code>）確認的，沒有另外做實驗。</li>
+    <li><b>用 cgroup 限制 page cache。</b>dirty bitmap 算的是頁面數量，不是寫入次數，所以把指令限制在一個小範圍裡、讓它一直重複使用同一批頁面，diff 就會變小。寫入 300 MB 時，dirty 從 330 MB 降到 78 MB；再搭配暫停前 flush，暫停從 685 ms 降到 55 ms。但用真實 agent 測試時，Sonnet 選擇安裝 <code>python3-full</code>，在 128 MiB 的上限下，apt 被限速卡了 20 分鐘以上，而不設上限時同一題只花 38 秒。agent 會裝什麼事先無法得知，所以這個上限預設關閉。</li>
+  </ul>
+
+  <figure aria-labelledby="c2-title">
+    <div class="fig-title" id="c2-title">寫入 300 MB 再 sync，VM 暫停時間（ms，兩次平均）</div>
+    <div class="bars" data-max="700" data-unit="ms">
+      <div class="bar-row" data-value="685" data-note="dirty 約 330 MB"><div class="bar-label">什麼都不做</div></div>
+      <div class="bar-row" data-value="409" data-note="只有暫停前 flush；dirty 約 330 MB"><div class="bar-label">只開暫停前 flush</div></div>
+      <div class="bar-row" data-value="299" data-note="memory.high 64 MiB；dirty 78 MB，但磁碟 fsync 仍在暫停內"><div class="bar-label">只限 page cache（64 MiB）</div></div>
+      <div class="bar-row" data-value="55" data-note="dirty 78 MB，磁碟已在暫停前 flush"><div class="bar-label">兩者一起</div></div>
+    </div>
+    <div class="bar-axis" aria-hidden="true"><span></span><span><i>0</i><i>350</i><i>700</i></span></div>
+    <figcaption>兩個做法要搭配才有效：限制 page cache 縮小暫停中記憶體的部分，暫停前 flush 拿掉磁碟的部分。同一個設定在這台機器上可能這次停 225 ms、下次停 815 ms，因為 WSL 主機的 I/O 會干擾；dirty 記憶體的數字則每次都很接近。原始資料在 <code>bench/results/20261128-231825</code>。</figcaption>
+  </figure>
+
+  <h2>踩過的坑</h2>
+  <div class="callout">
+    <p><b>遺失一張 diff，某一步就會在沒有任何警告的情況下壞掉。</b>每拍一次 diff snapshot，Firecracker 都會清空 dirty bitmap。有一次，一個指令在中途拍了幾張 epoch diff 之後失敗，這幾張 diff 沒有被套用到任何一步。下一步的記憶體因此變成新舊頁面混在一起，倒回之後，guest kernel 在 vsock 驅動裡 panic，而 host 這邊完全沒有察覺。現在，還沒套用的 diff 會記在 session 狀態裡，下一次 checkpoint 一定會全部套用，指令失敗也一樣。我們也寫了回歸測試，並刻意把舊行為放回去，確認測試真的會失敗。</p>
+  </div>
+  <ol>
+    <li><b>XFS 放在 loop 裝置上時，fsync 會被放大。</b>Firecracker 拍 snapshot 時一定會對磁碟檔做 fsync，而對 loop 裝置 flush 會把整個映像檔累積的髒資料全部寫出去。每步的暫停時間因此從 9 ms 一路長到 180 ms，直到我們改成每步做完就先 flush。</li>
+    <li><b>vsock 在每次拍 snapshot 時都會被重置，而且 host 那一端的連線不會被關掉，只會一直卡著。</b>解法是讓 guest 把指令當成有編號的工作來跑、輸出寫進檔案；host 拍完 snapshot 後主動關掉連線、重新連上，再用編號查結果。</li>
+    <li><b>XFS 預設會為每一筆寫入多預留 128 KB 的空間。</b>diff 是零散的 4 KB 頁面，每一頁都會多留一大塊，所以每步佔掉 46 MB 而不是 9 MB。</li>
+    <li><b>對外流量計數器被歸零了兩次。</b>這台 WSL 上的 kube-router 會改寫 iptables 的 FORWARD 鏈，把計數器歸零。改用獨立的 nftables 表格後，又因為 chain 取名叫 <code>fwd</code>，剛好是 nft 的保留字而建立失敗，結果一整輪的連外數據都變成「未知」。</li>
+    <li><b>驗收條件寫錯會產生假結果。</b>基礎映像本來就裝了 <code>requests</code>，讓一題被誤判成失敗；倒回那題原本只檢查「系統是乾淨的」，所以在碰到用量上限、agent 什麼都沒做的情況下，也被判成通過。</li>
+  </ol>
+
+  <h2>跟其他研究的關係</h2>
+  <p>同一個問題已經有不少人在做。下表只列各自的做法和主要結果。他們的數字是在不同硬體上量的，不能和我們的直接比較。</p>
+  <div class="table-wrap">
+    <table>
+      <thead><tr><th>研究</th><th>做法</th><th>主要結果</th></tr></thead>
+      <tbody>
+        <tr><td><a href="https://arxiv.org/abs/2605.22781">DeltaBox</a></td><td>Firecracker，guest 裡用 CRIU 存程序、改造過的 overlayfs、XFS reflink</td><td class="n">checkpoint 10.8 ms<br>restore 1.9 ms</td></tr>
+        <tr><td><a href="https://github.com/TencentCloud/CubeSandbox">CubeSandbox</a></td><td>開源沙盒，以 FICLONE（reflink）做 snapshot、clone、rollback</td><td>產品化的 API</td></tr>
+        <tr><td><a href="https://arxiv.org/abs/2604.28138">Crab</a></td><td>每一輪判斷需不需要存（CRIU＋ZFS）</td><td>超過 75% 的回合不需要存</td></tr>
+        <tr><td><a href="https://arxiv.org/abs/2609.35366">Planarian</a></td><td>為遠端（MCP）操作記錄補償動作</td><td>連遠端狀態也能倒回</td></tr>
+        <tr><td><a href="https://arxiv.org/abs/2608.14380">AgentRewind</a></td><td>倒回 workspace 檔案和 agent 的 context</td><td>保留失敗嘗試的摘要</td></tr>
+        <tr><td><a href="https://arxiv.org/abs/2608.29381">Safe to Resume?</a></td><td>研究倒回之後的安全性問題</td><td>整理出五種失敗模式</td></tr>
+        <tr class="ours"><td>stepback</td><td>整台 VM，只用原生 Firecracker snapshot</td><td>量出每一步的成本與取捨</td></tr>
+      </tbody>
+    </table>
+  </div>
+  <p>DeltaBox 走的是另一條路：不存整台 VM，只存 agent 程序，所以快得多。stepback 想回答的是比較單純的問題：如果只用 Firecracker 現成的 snapshot 功能，倒回整台 VM 要付多少成本，又該怎麼把它壓低。</p>
+
+  <h2>限制</h2>
+  <ul>
+    <li>只在 WSL2 的巢狀虛擬化、XFS 放在 loop 裝置上量過，沒有在實體 Linux 上驗證。暫停時間的雜訊很大。</li>
+    <li>對外的網路效果只會被標記，不會被復原。</li>
+    <li>同一時間只能跑一台 VM。guest 裡的小程式會以 root 執行任何送來的指令，而且沒有驗證。</li>
+    <li>Firecracker 的 incremental（diff）snapshot 在上游仍是 developer preview。</li>
+    <li>真實 agent 的測試只有 10 題、一個模型（Sonnet）、兩輪。</li>
+  </ul>
+
+  <footer>
+    <div>程式、測試與每一組原始資料：<a href="https://github.com/KJLavender/stepback">github.com/KJLavender/stepback</a>（README 有中英文版）。</div>
+    <div>文中提到的資料夾都在 <code>bench/results/</code> 底下。</div>
+  </footer>
+</main>
+
+<div class="tip" id="tip" hidden></div>
+<script>
+(function () {
+  var tip = document.getElementById('tip');
+  document.querySelectorAll('.bars').forEach(function (chart) {
+    var max = parseFloat(chart.dataset.max), unit = chart.dataset.unit || '';
+    chart.querySelectorAll('.bar-row').forEach(function (row) {
+      var v = parseFloat(row.dataset.value);
+      var label = row.querySelector('.bar-label').textContent;
+      var track = document.createElement('div');
+      track.className = 'bar-track';
+      track.tabIndex = 0;
+      track.setAttribute('aria-label', label + '：' + v + ' ' + unit);
+      var fill = document.createElement('div');
+      fill.className = 'bar-fill';
+      fill.style.width = 'calc((100% - 4.5rem) * ' + (v / max) + ')';
+      var val = document.createElement('span');
+      val.className = 'bar-val';
+      val.textContent = v + ' ' + unit;
+      track.appendChild(fill);
+      track.appendChild(val);
+      row.appendChild(track);
+      function show(x, y) {
+        tip.innerHTML = '<b>' + label + '</b><br>' + v + ' ' + unit + (row.dataset.note ? '<br>' + row.dataset.note : '');
+        tip.hidden = false;
+        var w = tip.offsetWidth, h = tip.offsetHeight;
+        tip.style.left = Math.max(8, Math.min(x + 12, window.innerWidth - w - 8)) + 'px';
+        tip.style.top = Math.max(8, y - h - 10) + 'px';
+      }
+      track.addEventListener('mousemove', function (e) { show(e.clientX, e.clientY); });
+      track.addEventListener('mouseleave', function () { tip.hidden = true; });
+      track.addEventListener('focus', function () { var r = track.getBoundingClientRect(); show(r.left + r.width / 2, r.top); });
+      track.addEventListener('blur', function () { tip.hidden = true; });
+    });
+  });
+})();
+</script>
