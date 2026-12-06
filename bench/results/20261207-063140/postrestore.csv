@@ -1,0 +1,3 @@
+mode,rollback_ms,hash_ms,all_ok
+file,123.6,246.7,True
+uffd-lazy,90.4,258.3,True

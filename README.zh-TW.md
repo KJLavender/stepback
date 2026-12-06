@@ -75,7 +75,7 @@ claude mcp add stepback -- wsl -u root -e /mnt/c/<repo 路徑>/sb mcp
 python3 -m unittest discover -s tests     # 不用開 VM（diskstat 測試需要 XFS mount）
 python3 tests/mcp_e2e.py                   # 用真的 VM 測 MCP server
 python3 tests/vm_e2e.py                    # vsock 上的 epoch、失敗的指令、背景整理、倒回後的資料完整性
-python3 bench/run_bench.py all             # scenarios、memsweep、growth、epochsweep、cachecap、heavysize、channel
+python3 bench/run_bench.py all             # scenarios、memsweep、growth、epochsweep、cachecap、heavysize、channel、restoremode、postrestore
 python bench/agent_run.py                  # 讓真的 agent 跑 10 題（在 Windows 端執行，需要 `claude`）
 ```
 
@@ -188,7 +188,31 @@ agent 每一步實際要等什麼？要等指令的往返時間，再加上 chec
 
 原始資料：`bench/results/20261201-024128`。
 
-**更快的倒回。** 以前每次倒回都會把 host 的網路設定（`ip`、`iptables`、`nft`）重跑一遍，大約花 37 ms。現在如果 tap 網卡已經是開的就跳過，改在背景重新檢查。用 vsock 時，倒回一次現在約 140 ms（`bench/results/20261207-023133`）。8 次倒回的中位數拆開來看：關掉舊的 Firecracker 程序 41 ms、複製磁碟 4 ms、啟動 Firecracker 7 ms、載入 snapshot 15 ms、等 guest 小程式回應 50～70 ms。guest 通常第一次連線就會回應，只是那一次本身就要約 45 ms。我們推測這是剛恢復的 guest 要一頁一頁從 snapshot 檔把記憶體載進來，也就是 REAP、FaaSnap 處理的問題，但還沒有驗證。
+**更快的倒回。** 以前每次倒回都會把 host 的網路設定（`ip`、`iptables`、`nft`）重跑一遍，大約花 37 ms。現在如果 tap 網卡已經是開的就跳過，改在背景重新檢查。用 vsock 時，倒回一次現在約 140 ms（`bench/results/20261207-023133`）。8 次倒回的中位數拆開來看：關掉舊的 Firecracker 程序 41 ms、複製磁碟 4 ms、啟動 Firecracker 7 ms、載入 snapshot 15 ms、等 guest 小程式回應 50～70 ms。guest 通常第一次連線就會回應，只是那一次本身就要約 45 ms。下一節會查清楚原因。
+
+## 倒回後的 page fault（實驗性的 userfaultfd 還原）
+
+**等的是什麼。** 從載入 snapshot 到 guest 小程式第一次回應之間，Firecracker 程序發生了約 1,200 次 page fault，等待時間是 74～106 ms，平均每次 fault 60～90 µs，比一般的 minor fault 慢了大約五十倍。我們先把記憶體檔從 host 的 page cache 清掉再測，結果一樣，所以不是讀磁碟造成的。為了分辨時間是花在 host 的 page fault，還是花在巢狀虛擬化建立分頁表（EPT），我們改用 Firecracker 的 userfaultfd（「Uffd」）後端來還原，由我們自己的頁面服務程式（`stepback/uffd_handler.py`）在 VM 恢復之前填入 guest 記憶體。先把 512 MB 全部填好的話，guest 恢復後 8 ms 就回應了；用原本的檔案映射則要約 45 ms。所以成本確實是 host 的 page fault。
+
+**照 REAP 的做法記錄工作集。** 全部先填要 200～350 ms，比它省下的 fault 時間還多。所以跟 REAP 一樣，頁面服務程式會記下 guest 從恢復到回應之間碰到了哪些頁面（約 1,850 頁），下次恢復前只先填這些頁，只要約 9 ms。有兩個細節決定了做法值不值得：
+
+- Python 啟動要約 50 ms，不能放在倒回的過程裡。所以頁面服務程式是預先啟動、在旁待命的，等 Firecracker 連上時才告訴它要服務哪一步。
+- 填完工作集之後，不能再把其餘記憶體整批填滿。512 MB 全部填成匿名記憶體的話，下次倒回時關掉這台 VM 會多花約 20 ms。在 `uffd-lazy` 模式下，其餘頁面在 VM 存活期間按需填入；每次 fault 會把周圍 256 KB 一起填，因為一次只填一個 4 KB 頁面要繞一趟 Python（約 130 µs），會讓之後讀 64 MB 從 0.25 秒變成 2.2 秒。
+
+倒回時間（8 次中位數），每次還原都有檢查：page cache 裡的資料完整、kernel 沒有 BUG／Oops，而且之後存的新一步也能正確還原：
+
+| 還原方式 | 關舊 VM | 載入（含預填） | guest 回應 | 倒回總計 |
+|---|---|---|---|---|
+| 檔案映射（預設） | 47 ms | 12 ms | 47 ms | 117 ms |
+| uffd，全部先填 | 85 ms | 351 ms | 8 ms | 438 ms |
+| uffd，工作集＋背景補齊 | 72 ms | 14 ms | 9 ms | 109 ms |
+| uffd，工作集＋按需（`uffd-lazy`） | 51 ms | 14 ms | 11 ms | **91 ms** |
+
+倒回之後馬上對一個只存在 guest page cache 裡的 64 MB 檔案算雜湊，檔案映射要 247 ms，`uffd-lazy` 要 258 ms。
+
+`uffd-lazy` 讓倒回快了約 22%，但預設仍然是檔案映射。lazy 模式多了一個 Python 程序，必須跟 VM 活得一樣久；它一旦掛掉，guest 下次碰到還沒填的頁面就會卡住。要使用的話，設定 `STEPBACK_RESTORE=uffd-lazy`。`tests/vm_e2e.py` 在兩種模式下都會通過。原始資料：`bench/results/20261207-063010`（還原方式）、`bench/results/20261207-063140`（倒回後讀 64 MB）。
+
+以上都是在 WSL2 巢狀虛擬化下量的，在這種環境下，每次第一次接觸頁面的成本特別高。在實體機上，檔案映射的 fault 應該便宜得多，差距可能會變小，但我們沒有量過。
 
 ## 學到的事
 
@@ -201,6 +225,7 @@ agent 每一步實際要等什麼？要等指令的往返時間，再加上 chec
 7. **真的 agent 走的步數少、每步很大。** Sonnet 常常一個指令就把安裝、設定、測試全部做完。每個指令只存一次的話，沒辦法倒回到這種大步驟的中間。
 8. **重度步驟大多是 guest 的 page cache，再加上磁碟的 fsync。** 事後才丟掉快取沒有用，因為 Firecracker 還是會把所有 dirty 過的頁面存下來。用 guest 的 cgroup 限制 page cache，能讓 dirty 量保持在小範圍；在暫停前先由 host flush，能把磁碟 fsync 移出暫停。兩者一起用，寫入 300 MB 的暫停從 685 ms 降到 55 ms，apt 安裝從 585 ms 降到 261 ms。
 9. **遺失一張 diff，會讓某一步在沒有任何警告的情況下壞掉。** 每拍一次 diff snapshot，Firecracker 就會清空 dirty bitmap。有一次測試中，指令在拍了幾張 epoch diff 之後失敗，這些 diff 沒有被套用到任何一步。結果下一步的記憶體變成新舊頁面混在一起，還原後 guest kernel 在 vsock 驅動裡 panic，而 host 這邊完全沒有察覺。現在還沒套用的 diff 會記在 session 狀態裡，下一次 checkpoint 一定要全部套用，即使指令失敗也一樣。`tests/vm_e2e.py` 涵蓋這個情況；我們刻意把舊行為放回去時，這個測試確實失敗了。
+10. **倒回後的等待是 page fault，用工作集可以解決大部分。** guest 能回應之前，約 1,200 次第一次接觸的 fault 要花約 45 ms。在恢復前先填好 guest 那時需要的約 1,850 頁（REAP 的想法），可以降到約 10 ms。但細節決定值不值得：頁面服務程式的啟動要放在倒回之外，也不要填那些只會讓下次關 VM 變慢的記憶體。
 
 ## 相關研究
 
@@ -219,6 +244,7 @@ stepback 用的是單純的 Firecracker snapshot 倒回整台 VM，並量測這�
 
 - 對外連線的效果只會被標記，不會被復原。
 - 同時只能跑一台 VM。
+- `STEPBACK_RESTORE=uffd-lazy` 是實驗功能：guest 在整個生命週期內都要依賴一個 Python 頁面服務程式。
 - guest 小程式會以 root 執行任何送來的指令，而且沒有驗證。host 上任何能打開該 session `v.sock` 的程式，都能在 guest 裡執行指令。
 - Firecracker 的 incremental（diff）snapshot 在上游仍是 developer preview。
 - 數字來自 WSL2 巢狀虛擬化和 loop 裝置上的 XFS，沒有在實體 Linux 上驗證過。

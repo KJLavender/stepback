@@ -1,0 +1,16 @@
+{
+ "postrestore": [
+  {
+   "mode": "file",
+   "rollback_ms": 123.6,
+   "hash_ms": 246.7,
+   "all_ok": true
+  },
+  {
+   "mode": "uffd-lazy",
+   "rollback_ms": 90.4,
+   "hash_ms": 258.3,
+   "all_ok": true
+  }
+ ]
+}

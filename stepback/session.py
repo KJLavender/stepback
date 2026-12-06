@@ -27,6 +27,7 @@ import os
 import shutil
 import signal
 import subprocess
+import sys
 import threading
 import time
 from contextlib import contextmanager
@@ -44,6 +45,9 @@ HOST_IP = "172.16.0.1"
 GUEST_IP = "172.16.0.2"
 GUEST_MAC = "06:00:AC:10:00:02"
 PRE_FLUSH = os.environ.get("STEPBACK_PRE_FLUSH", "1") != "0"
+# how goto loads guest memory: "file" (Firecracker maps the memory file) or,
+# experimental, "uffd-eager" / "uffd-ws" / "uffd-record" (see uffd_handler.py)
+RESTORE_MODE = os.environ.get("STEPBACK_RESTORE", "file")
 
 
 def now_ms():
@@ -325,6 +329,13 @@ class Session:
         try:
             os.unlink(os.path.join(self.run, "fc.pid"))
         except FileNotFoundError:
+            pass
+        # the page server of a userfaultfd-restored VM has nothing left to serve
+        try:
+            with open(os.path.join(self.run, "uffd-active.pid")) as f:
+                os.kill(int(f.read()), signal.SIGKILL)
+            os.unlink(os.path.join(self.run, "uffd-active.pid"))
+        except (OSError, ValueError):
             pass
 
     # ---- guest channel ---------------------------------------------------
@@ -626,6 +637,9 @@ class Session:
         target = self.step(sid)
         d = self.step_dir(target.id)
         t0 = now_ms()
+        mode = RESTORE_MODE
+        if mode != "file" and self._uffd_standby() is None:
+            self._start_uffd_standby()  # first userfaultfd rollback: no standby page server yet
         self.kill_fc()
         self._drop_carry()
         t1 = now_ms()
@@ -638,11 +652,20 @@ class Session:
             self._setup_tap()
         self._spawn_fc()
         t3 = now_ms()
-        self.api.snapshot_load(os.path.join(d, "vmstate"), os.path.join(d, "mem"), resume=True)
+        prefetch = {}
+        if mode == "file":
+            self.api.snapshot_load(os.path.join(d, "vmstate"), os.path.join(d, "mem"), resume=True)
+        else:
+            prefetch = self._load_uffd(d, mode.split("-", 1)[1])
         t4 = now_ms()
         self.wait_guest(timeout=30)
         t5 = now_ms()
+        if mode != "file":
+            open(prefetch["ready_path"] + ".guest", "w").close()  # page server: stop recording now
+            # have a page server waiting for the next rollback (not a daemon: CLI exit waits for it)
+            threading.Thread(target=self._start_uffd_standby).start()
         rec = {"to": sid, "from": self.state.head, "at": time.time(), "channel": self.state.channel,
+               "restore_mode": mode, "prefetch": prefetch,
                "external_effects_kept": self.undone_with_egress(self.state.head, sid),
                "bg_wait_ms": bg_wait_ms, "kill_ms": t1 - t0, "disk_ms": t2 - t1, "spawn_ms": t3 - t2,
                "load_ms": t4 - t3, "ready_ms": t5 - t4, "total_ms": t5 - t0}
@@ -651,6 +674,81 @@ class Session:
             self.state.head = sid
         self.save()
         return rec
+
+    def _uffd_standby(self):
+        """PID of a page server that is started and waiting for Firecracker, or None."""
+        try:
+            with open(os.path.join(self.run, "uffd-standby.pid")) as f:
+                pid = int(f.read())
+            with open(f"/proc/{pid}/cmdline", "rb") as f:
+                alive = b"uffd_handler" in f.read()
+        except (OSError, ValueError):
+            return None
+        return pid if alive and os.path.exists(os.path.join(self.run, "uffd.sock")) else None
+
+    def _start_uffd_standby(self):
+        """Start a page server ahead of time (experimental, see uffd_handler.py).
+
+        It binds run/uffd.sock and waits. Only when Firecracker connects does it
+        read run/uffd.target to learn which step's memory to serve, so Python's
+        startup time stays out of the rollback.
+        """
+        os.makedirs(self.run, exist_ok=True)
+        uds = os.path.join(self.run, "uffd.sock")
+        if os.path.exists(uds):
+            os.unlink(uds)
+        pkg_parent = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        log = open(os.path.join(self.run, "uffd.log"), "ab")
+        proc = subprocess.Popen([sys.executable, "-m", "stepback.uffd_handler", "--sock", uds,
+                                 "--target", os.path.join(self.run, "uffd.target"),
+                                 "--ws", os.path.join(self.root, "uffd-ws.txt")],
+                                env=dict(os.environ, PYTHONPATH=pkg_parent), stdin=subprocess.DEVNULL,
+                                stdout=log, stderr=log, start_new_session=True)
+        with open(os.path.join(self.run, "uffd-standby.pid"), "w") as f:
+            f.write(str(proc.pid))
+
+    def _stop_uffd_handlers(self):
+        for name in ("uffd-standby.pid", "uffd-active.pid"):
+            try:
+                with open(os.path.join(self.run, name)) as f:
+                    os.kill(int(f.read()), signal.SIGKILL)
+            except (OSError, ValueError):
+                pass
+
+    def _load_uffd(self, d, how):
+        """Load the snapshot with the Uffd backend; resume once the page server's prefetch is done.
+
+        how: "eager" (copy all memory before resuming) or "ws" (copy the recorded
+        working set first; the first use records it).
+        """
+        uds = os.path.join(self.run, "uffd.sock")
+        ready = os.path.join(self.run, f"uffd.ready.{time.time_ns()}")
+        deadline = time.monotonic() + 10
+        while not os.path.exists(uds):
+            if time.monotonic() > deadline:
+                raise RuntimeError("uffd handler did not start; see run/uffd.log")
+            time.sleep(0.001)
+        tmp = os.path.join(self.run, "uffd.target.tmp")
+        with open(tmp, "w") as f:
+            json.dump({"mem": os.path.join(d, "mem"), "mode": how, "ready": ready}, f)
+        os.replace(tmp, os.path.join(self.run, "uffd.target"))
+        standby = os.path.join(self.run, "uffd-standby.pid")
+        if os.path.exists(standby):  # this one is now in use
+            os.replace(standby, os.path.join(self.run, "uffd-active.pid"))
+        self.api.put("/snapshot/load", {
+            "snapshot_path": os.path.join(d, "vmstate"),
+            "mem_backend": {"backend_type": "Uffd", "backend_path": uds},
+            "track_dirty_pages": True, "resume_vm": False, "clock_realtime": True})
+        deadline = time.monotonic() + 30
+        while not os.path.exists(ready):
+            if time.monotonic() > deadline:
+                raise RuntimeError("uffd handler did not finish its prefetch; see run/uffd.log")
+            time.sleep(0.001)
+        with open(ready) as f:
+            info = json.load(f)
+        self.api.resume()
+        info["ready_path"] = ready
+        return info
 
     def ancestors(self, sid):
         out = []
@@ -674,6 +772,7 @@ class Session:
 
     def stop(self):
         self.kill_fc()
+        self._stop_uffd_handlers()
 
     def destroy(self):
         try:
@@ -681,6 +780,7 @@ class Session:
         except RuntimeError:
             pass  # deleting everything anyway
         self.kill_fc()
+        self._stop_uffd_handlers()
         if os.path.isdir(self.root):
             shutil.rmtree(self.root)
         self.state = State()

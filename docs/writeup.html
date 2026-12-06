@@ -194,6 +194,7 @@ footer { border-top: 1px solid var(--rule); padding-top: 1.2rem; font-size: .88r
         <tr><td>vsock 取代 SSH</td><td>指令往返、倒回時等 guest 就緒的時間</td><td class="n">150 → 10 ms<br>倒回 454 → ~190 ms</td></tr>
         <tr><td>背景整理</td><td>agent 不用等組記憶體檔和 flush</td><td class="n">399 → 27 ms</td></tr>
         <tr><td>倒回時跳過已經設好的網路設定</td><td>倒回時間</td><td class="n">169 → 136 ms</td></tr>
+        <tr><td>預填工作集再恢復（實驗功能，<code>uffd-lazy</code>）</td><td>倒回後等 guest 回應的時間</td><td class="n">47 → 11 ms<br>倒回 117 → 91 ms</td></tr>
         <tr><td>步驟內 epoch（每 100 ms 先存一部分）</td><td>指令結束時的暫停</td><td class="n">538 → 11 ms</td></tr>
         <tr><td>XFS <code>cowextsize</code> 設成 4 KB</td><td>每一步佔用的空間</td><td class="n">46 → 9 MB／步</td></tr>
       </tbody>
@@ -218,6 +219,27 @@ footer { border-top: 1px solid var(--rule); padding-top: 1.2rem; font-size: .88r
     <div class="bar-axis" aria-hidden="true"><span></span><span><i>0</i><i>350</i><i>700</i></span></div>
     <figcaption>兩個做法要搭配才有效：限制 page cache 縮小暫停中記憶體的部分，暫停前 flush 拿掉磁碟的部分。同一個設定在這台機器上可能這次停 225 ms、下次停 815 ms，因為 WSL 主機的 I/O 會干擾；dirty 記憶體的數字則每次都很接近。原始資料在 <code>bench/results/20261128-231825</code>。</figcaption>
   </figure>
+
+  <h2>倒回之後在等什麼</h2>
+  <p>倒回時，載入 snapshot 只要十幾 ms，但還要再等 40～50 ms，guest 才會回應第一個指令。我們量到這段時間裡，Firecracker 程序發生了約 1,200 次 page fault，平均每次 60–90 µs，比一般的 minor fault 慢了大約五十倍。先把記憶體檔從 host 的 page cache 清掉再測，結果一樣，所以不是讀磁碟的問題。</p>
+  <p>為了確認時間是花在哪裡，我們改用 Firecracker 的 userfaultfd 後端來還原，由一個自己寫的頁面服務程式在 VM 恢復之前，先把記憶體填進去。全部 512 MB 先填好的話，guest 恢復後 8 ms 就回應了，所以成本確實是 host 的 page fault。可是全部填要 200–350 ms，比省下的時間還多。</p>
+  <p>於是我們照 REAP 的做法，記下 guest 從恢復到回應之間碰到的頁面（約 1,850 頁），下次恢復前只先填這些，只要約 9 ms。其中有兩個細節很關鍵：</p>
+  <ul>
+    <li>頁面服務程式要預先啟動、在旁待命，Python 的啟動時間才不會算進倒回。</li>
+    <li>填完工作集後，不能把其餘記憶體整批補滿。整台 VM 的記憶體都變成匿名記憶體後，下次關掉它會多花約 20 ms。</li>
+  </ul>
+  <div class="table-wrap">
+    <table>
+      <thead><tr><th>還原方式</th><th>關舊 VM</th><th>載入（含預填）</th><th>guest 回應</th><th>倒回總計</th></tr></thead>
+      <tbody>
+        <tr><td>檔案映射（預設）</td><td class="n">47 ms</td><td class="n">12 ms</td><td class="n">47 ms</td><td class="n">117 ms</td></tr>
+        <tr><td>全部先填</td><td class="n">85 ms</td><td class="n">351 ms</td><td class="n">8 ms</td><td class="n">438 ms</td></tr>
+        <tr><td>工作集＋背景補齊</td><td class="n">72 ms</td><td class="n">14 ms</td><td class="n">9 ms</td><td class="n">109 ms</td></tr>
+        <tr class="ours"><td>工作集＋按需（<code>uffd-lazy</code>）</td><td class="n">51 ms</td><td class="n">14 ms</td><td class="n">11 ms</td><td class="n">91 ms</td></tr>
+      </tbody>
+    </table>
+  </div>
+  <p>按需模式一開始每次只填一頁，結果倒回之後讀一個 64 MB 的檔案，花了 2.2 秒，原本的檔案映射只要 0.25 秒。後來改成每次 fault 就把周圍 256 KB 一起填進去，時間降到 258 ms，跟檔案映射差不多。即使這樣，預設還是維持檔案映射，因為按需模式要多一個程序陪著 VM 活著，它一掛掉，guest 就會卡住。以上都是在巢狀虛擬化下量的，在這種環境裡第一次接觸頁面特別貴；換到實體機上，差距應該會變小，但我們沒有量過。</p>
 
   <h2>踩過的坑</h2>
   <div class="callout">
@@ -254,6 +276,7 @@ footer { border-top: 1px solid var(--rule); padding-top: 1.2rem; font-size: .88r
     <li>只在 WSL2 的巢狀虛擬化、XFS 放在 loop 裝置上量過，沒有在實體 Linux 上驗證。暫停時間的雜訊很大。</li>
     <li>對外的網路效果只會被標記，不會被復原。</li>
     <li>同一時間只能跑一台 VM。guest 裡的小程式會以 root 執行任何送來的指令，而且沒有驗證。</li>
+    <li><code>uffd-lazy</code> 還原是實驗功能，guest 在整個生命週期內都要依賴一個 Python 頁面服務程式。</li>
     <li>Firecracker 的 incremental（diff）snapshot 在上游仍是 developer preview。</li>
     <li>真實 agent 的測試只有 10 題、兩個模型，每種設定只跑一到兩輪。</li>
   </ul>

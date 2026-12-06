@@ -7,6 +7,8 @@
     python3 bench/run_bench.py cachecap    # dirty memory vs guest memory.high cap
     python3 bench/run_bench.py heavysize   # heavy steps vs guest RAM size
     python3 bench/run_bench.py channel     # agent-visible wait: SSH vs vsock, sync vs background
+    python3 bench/run_bench.py restoremode # rollback: file mapping vs userfaultfd prefetch modes
+    python3 bench/run_bench.py postrestore # rollback, then touch 64 MB: file vs uffd-lazy
     python3 bench/run_bench.py all
 
 Writes CSV/JSON into bench/results/<timestamp>/.
@@ -300,6 +302,111 @@ def channel(steps=15, restores=5, think_s=1.0):
     return summary
 
 
+def restoremode(modes=("file", "uffd-eager", "uffd-ws", "uffd-lazy"), restores=8):
+    """Guest readiness after a rollback: Firecracker file mapping vs userfaultfd prefetch.
+
+    Every restore is checked: data that only lives in the guest page cache must
+    match, the guest kernel must log no BUG/Oops, and a step taken after a
+    userfaultfd restore must itself restore correctly.
+    """
+    import stepback.session as sess
+    s = fresh("bench-restore", 512)
+    s.async_finish = True
+    run(s, "dd if=/dev/urandom of=/root/pc.bin bs=1M count=64 status=none; sha256sum /root/pc.bin > /root/pc.sum; echo ok")
+    for i in range(3):
+        run(s, f"echo {i} >> /root/n")
+    s.finish_pending()
+    targets = [1, 2, 3, 4]
+    check = ("sha256sum -c /root/pc.sum >/dev/null && echo DATA_OK; "
+             "dmesg | grep -cE 'BUG:|Oops:|Kernel panic|list_add corruption|general protection'")
+    rows, summary = [], []
+    for mode in modes:
+        sess.RESTORE_MODE = mode
+        if mode in ("uffd-ws", "uffd-lazy"):
+            ws = os.path.join(s.root, "uffd-ws.txt")
+            if os.path.exists(ws):
+                os.unlink(ws)
+            s.goto(targets[0])  # first use records the working set
+            time.sleep(1.0)
+        recs = []
+        for i in range(restores):
+            time.sleep(0.5)
+            rec = s.goto(targets[i % len(targets)])
+            rc, out = s.guest_run(check)
+            ok = "DATA_OK" in out and out.strip().splitlines()[-1] == "0"
+            row = {"mode": mode, "to": rec["to"], "ok": ok, "load_ms": round(rec["load_ms"], 1),
+                   "ready_ms": round(rec["ready_ms"], 1), "total_ms": round(rec["total_ms"], 1),
+                   "kill_ms": round(rec["kill_ms"], 1), "disk_ms": round(rec["disk_ms"], 1),
+                   "spawn_ms": round(rec["spawn_ms"], 1),
+                   "prefetch_ms": round(rec["prefetch"].get("prefetch_ms", 0), 1),
+                   "prefetch_pages": rec["prefetch"].get("pages", 0)}
+            print("  ", row)
+            rows.append(row)
+            recs.append(row)
+        # a step taken on top of this restore must restore correctly too
+        time.sleep(1.0)
+        st, _ = s.exec(f"echo after-{mode} >> /root/n")
+        sess.RESTORE_MODE = "file"
+        s.goto(targets[0])
+        s.goto(st.id)
+        rc, out = s.guest_run(f"tail -1 /root/n; {check}")
+        chain_ok = f"after-{mode}" in out and "DATA_OK" in out
+        med = lambda k: round(statistics.median(r[k] for r in recs), 1)
+        summary.append({"mode": mode, "all_ok": all(r["ok"] for r in recs) and chain_ok,
+                        "kill_ms": med("kill_ms"), "spawn_ms": med("spawn_ms"),
+                        "load_ms": med("load_ms"), "ready_ms": med("ready_ms"), "total_ms": med("total_ms"),
+                        "prefetch_ms": med("prefetch_ms"), "prefetch_pages": med("prefetch_pages")})
+        print("  ", summary[-1])
+    sess.RESTORE_MODE = "file"
+    write_csv(os.path.join(OUT, "restoremode.csv"), summary)
+    write_csv(os.path.join(OUT, "restoremode_detail.csv"), rows)
+    s.destroy()
+    return summary
+
+
+def postrestore(modes=("file", "uffd-lazy"), restores=5):
+    """Rollback, then hash a 64 MB file that only lives in the guest page cache.
+
+    The hash touches ~16k pages that must come from the step's memory file: with
+    the file mapping the kernel faults them in, with uffd-lazy our page server
+    does (STEPBACK_UFFD_FAULT_AROUND sets how much it copies per fault).
+    """
+    import stepback.session as sess
+    s = fresh("bench-postrestore", 512)
+    s.async_finish = True
+    run(s, "dd if=/dev/urandom of=/root/pc.bin bs=1M count=64 status=none; echo ok")
+    run(s, "echo x >> /root/n")
+    s.finish_pending()
+    rows = []
+    for mode in modes:
+        sess.RESTORE_MODE = mode
+        if mode != "file":
+            s.goto(1)  # first use records the working set
+            time.sleep(0.5)
+        for i in range(restores):
+            time.sleep(0.5)
+            rec = s.goto(1 + i % 2)
+            t = time.perf_counter()
+            rc, out = s.guest_run("sha256sum /root/pc.bin >/dev/null && echo ok")
+            hash_ms = (time.perf_counter() - t) * 1000
+            rows.append({"mode": mode, "rollback_ms": round(rec["total_ms"], 1), "hash_ms": round(hash_ms, 1),
+                         "ok": "ok" in out,
+                         "fault_around": os.environ.get("STEPBACK_UFFD_FAULT_AROUND", str(256 << 10))})
+            print("  ", rows[-1])
+    sess.RESTORE_MODE = "file"
+    summary = []
+    for mode in modes:
+        rs = [r for r in rows if r["mode"] == mode]
+        summary.append({"mode": mode, "rollback_ms": round(statistics.median(r["rollback_ms"] for r in rs), 1),
+                        "hash_ms": round(statistics.median(r["hash_ms"] for r in rs), 1),
+                        "all_ok": all(r["ok"] for r in rs)})
+        print("  ", summary[-1])
+    write_csv(os.path.join(OUT, "postrestore.csv"), summary)
+    write_csv(os.path.join(OUT, "postrestore_detail.csv"), rows)
+    s.destroy()
+    return summary
+
+
 def growth(n=100):
     s = Session("bench-growth")
     s.destroy()
@@ -339,6 +446,10 @@ def main():
         summary["heavysize"] = heavysize()
     if what in ("channel", "all"):
         summary["channel"] = channel()
+    if what in ("restoremode", "all"):
+        summary["restoremode"] = restoremode()
+    if what in ("postrestore", "all"):
+        summary["postrestore"] = postrestore()
     with open(os.path.join(OUT, "summary.json"), "w") as f:
         json.dump(summary, f, indent=1, default=str)
     print("results in", OUT)

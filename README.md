@@ -75,7 +75,7 @@ Set `STEPBACK_EPOCH_MS` or `STEPBACK_CACHE_CAP_MB` to turn on epochs or the page
 python3 -m unittest discover -s tests     # no VM needed (diskstat needs the XFS mount)
 python3 tests/mcp_e2e.py                   # MCP server against a real VM
 python3 tests/vm_e2e.py                    # epochs over vsock, failed commands, background work, restore integrity
-python3 bench/run_bench.py all             # scenarios, memsweep, growth, epochsweep, cachecap, heavysize, channel
+python3 bench/run_bench.py all             # scenarios, memsweep, growth, epochsweep, cachecap, heavysize, channel, restoremode, postrestore
 python bench/agent_run.py                  # real agent on 10 tasks (Windows side, needs `claude`)
 ```
 
@@ -188,7 +188,31 @@ Two real-agent tasks (nginx, and the rollback task) also passed over vsock with 
 
 Raw data: `bench/results/20261201-024128`.
 
-**Faster rollback.** A rollback used to re-run the host network setup (`ip`, `iptables`, `nft`) every time, about 37 ms. It now skips that when the tap device is already up, and re-checks it in the background. With vsock, a rollback now takes about 140 ms (`bench/results/20261207-023133`). Median breakdown over 8 rollbacks: stopping the old Firecracker process 41 ms, cloning the disk 4 ms, starting Firecracker 7 ms, loading the snapshot 15 ms, waiting for the guest agent to answer 50–70 ms. The guest usually answers the very first connection attempt, but that attempt alone takes about 45 ms. We think this is the resumed guest faulting in its memory pages from the snapshot file one by one, the problem REAP and FaaSnap address. We have not verified this.
+**Faster rollback.** A rollback used to re-run the host network setup (`ip`, `iptables`, `nft`) every time, about 37 ms. It now skips that when the tap device is already up, and re-checks it in the background. With vsock, a rollback now takes about 140 ms (`bench/results/20261207-023133`). Median breakdown over 8 rollbacks: stopping the old Firecracker process 41 ms, cloning the disk 4 ms, starting Firecracker 7 ms, loading the snapshot 15 ms, waiting for the guest agent to answer 50–70 ms. The guest usually answers the very first connection attempt, but that attempt alone takes about 45 ms. The next section checks why.
+
+## Rollback page faults (experimental userfaultfd restore)
+
+**What the wait is.** Between loading the snapshot and the guest agent's first answer, the Firecracker process took about 1,200 page faults, and the wait was 74–106 ms. That is 60–90 µs per fault, about fifty times slower than an ordinary minor fault. Dropping the memory file from the host page cache first made no difference, so the cost is not disk reads. To find out whether the time goes to host page faults or to building the nested-virtualization page tables (EPT), we restored through Firecracker's userfaultfd ("Uffd") backend, with our own page server (`stepback/uffd_handler.py`) filling guest memory before the VM resumes. With all 512 MB copied in first, the guest answered 8 ms after resuming, against about 45 ms with the normal file mapping. So the host page faults are the cost.
+
+**REAP-style working set.** Copying everything first takes 200–350 ms, which is worse than the faults it saves. Like REAP, the page server records which pages the guest touches between resuming and answering, about 1,850 pages, and copies only those before the next resume, which takes about 9 ms. Two details mattered:
+
+- Python start-up (~50 ms) has to stay out of the rollback, so a page server is started ahead of time and only told which step to serve once Firecracker connects.
+- After the working set, the page server must not bulk-copy the rest of memory. A fully populated 512 MB anonymous mapping made stopping that VM at the next rollback about 20 ms slower. In `uffd-lazy` mode it serves the remaining pages on demand for the VM's lifetime. It copies a 256 KB block around each fault, because one Python round trip per 4 KB page (about 130 µs) made a later 64 MB read take 2.2 s instead of 0.25 s.
+
+Rollback, median of 8, every restore checked (page-cache data intact, no kernel BUG/Oops, and a step taken afterwards restores correctly):
+
+| restore mode | stop old VM | load (incl. prefetch) | guest answers | rollback total |
+|---|---|---|---|---|
+| file mapping (default) | 47 ms | 12 ms | 47 ms | 117 ms |
+| uffd, copy everything first | 85 ms | 351 ms | 8 ms | 438 ms |
+| uffd, working set + background fill | 72 ms | 14 ms | 9 ms | 109 ms |
+| uffd, working set + on demand (`uffd-lazy`) | 51 ms | 14 ms | 11 ms | **91 ms** |
+
+Hashing a 64 MB file that only lived in the guest page cache right after a rollback took 247 ms with the file mapping and 258 ms with `uffd-lazy`.
+
+`uffd-lazy` makes a rollback about 22% faster, but the file mapping stays the default. The lazy page server is an extra Python process that has to stay alive as long as the VM: if it dies, the guest hangs on its next missing page. Turn it on with `STEPBACK_RESTORE=uffd-lazy`. `tests/vm_e2e.py` passes in both modes. Raw data: `bench/results/20261207-063010` (restore modes) and `bench/results/20261207-063140` (rollback, then 64 MB).
+
+All of this was measured under WSL2 nested virtualization, where each first touch is unusually expensive. On bare metal the file mapping's faults should be much cheaper, so the gap is likely smaller. We have not measured that.
 
 ## What we learned
 
@@ -201,6 +225,7 @@ Raw data: `bench/results/20261201-024128`.
 7. **A real agent takes few, large steps.** Sonnet often installs, configures and tests in a single command. With one checkpoint per command, undo cannot go back to a point inside such a step.
 8. **Heavy steps are mostly guest page cache, plus the disk fsync.** Dropping the cache after the fact does not help, because Firecracker still saves every page that was dirty. Capping the page cache with a guest cgroup keeps the dirty set small. A host flush just before the pause takes the disk fsync out of the pause. Together they cut a 300 MB write from 685 ms to 55 ms of pause, and an apt install from 585 ms to 261 ms.
 9. **A lost diff silently corrupts a step.** Every diff snapshot clears Firecracker's dirty bitmap. In one test, a command failed after several epoch diffs had been taken, and those diffs were never applied anywhere. The next step's memory was then a mix of old and new pages. Restoring it made the guest kernel panic inside the vsock driver. Nothing on the host side noticed anything wrong. Unapplied diffs are now recorded in the session state, and the next checkpoint must apply all of them, even when the command fails. `tests/vm_e2e.py` covers this case, and when we put the old behaviour back on purpose, the test failed.
+10. **After a rollback, the wait is page faults, and a working set fixes most of it.** About 1,200 first-touch faults cost about 45 ms before the guest can answer. Copying the ~1,850 pages the guest needs at that moment before resuming (REAP's idea) brings it to about 10 ms. The details decide whether it pays off: keep the page server's start-up out of the rollback, and don't populate memory that will only make the next VM teardown slower.
 
 ## Related work
 
@@ -219,6 +244,7 @@ stepback restores the whole VM with plain Firecracker snapshots, and it measures
 
 - Network effects are only flagged, not undone.
 - One VM at a time.
+- `STEPBACK_RESTORE=uffd-lazy` is experimental: the guest depends on a Python page server for its whole life.
 - The guest agent runs any command it is sent, as root, with no authentication. Anything on the host that can open the session's `v.sock` can run commands in the guest.
 - Firecracker's incremental (diff) snapshots are still a developer preview upstream.
 - The numbers come from WSL2 nested virtualization with XFS on a loop device. They have not been checked on bare-metal Linux.

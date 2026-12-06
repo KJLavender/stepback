@@ -1,0 +1,48 @@
+{
+ "restoremode": [
+  {
+   "mode": "file",
+   "all_ok": true,
+   "kill_ms": 46.7,
+   "spawn_ms": 6.9,
+   "load_ms": 12.2,
+   "ready_ms": 47.2,
+   "total_ms": 117.2,
+   "prefetch_ms": 0.0,
+   "prefetch_pages": 0.0
+  },
+  {
+   "mode": "uffd-eager",
+   "all_ok": true,
+   "kill_ms": 84.8,
+   "spawn_ms": 7.0,
+   "load_ms": 350.8,
+   "ready_ms": 8.1,
+   "total_ms": 437.5,
+   "prefetch_ms": 346.9,
+   "prefetch_pages": 131072.0
+  },
+  {
+   "mode": "uffd-ws",
+   "all_ok": true,
+   "kill_ms": 71.5,
+   "spawn_ms": 6.9,
+   "load_ms": 14.3,
+   "ready_ms": 9.2,
+   "total_ms": 109.0,
+   "prefetch_ms": 8.7,
+   "prefetch_pages": 1852.0
+  },
+  {
+   "mode": "uffd-lazy",
+   "all_ok": true,
+   "kill_ms": 51.0,
+   "spawn_ms": 6.8,
+   "load_ms": 14.2,
+   "ready_ms": 10.5,
+   "total_ms": 91.3,
+   "prefetch_ms": 8.7,
+   "prefetch_pages": 1815.0
+  }
+ ]
+}

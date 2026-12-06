@@ -1,0 +1,5 @@
+mode,all_ok,kill_ms,spawn_ms,load_ms,ready_ms,total_ms,prefetch_ms,prefetch_pages
+file,True,46.7,6.9,12.2,47.2,117.2,0.0,0.0
+uffd-eager,True,84.8,7.0,350.8,8.1,437.5,346.9,131072.0
+uffd-ws,True,71.5,6.9,14.3,9.2,109.0,8.7,1852.0
+uffd-lazy,True,51.0,6.8,14.2,10.5,91.3,8.7,1815.0

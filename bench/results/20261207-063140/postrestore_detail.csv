@@ -1,0 +1,11 @@
+mode,rollback_ms,hash_ms,ok,fault_around
+file,145.3,246.7,True,262144
+file,123.6,296.9,True,262144
+file,106.1,244.7,True,262144
+file,100.1,243.1,True,262144
+file,125.4,432.5,True,262144
+uffd-lazy,125.6,316.8,True,262144
+uffd-lazy,90.4,258.3,True,262144
+uffd-lazy,80.7,253.9,True,262144
+uffd-lazy,83.9,256.1,True,262144
+uffd-lazy,94.2,306.6,True,262144
