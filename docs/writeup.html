@@ -128,7 +128,7 @@ footer { border-top: 1px solid var(--rule); padding-top: 1.2rem; font-size: .88r
     <div><dt>11–15 ms</dt><dd>一個小指令讓 VM 暫停的時間。guest 從 256 MB 加到 2 GB，數字幾乎不變，因為成本取決於這一步寫了多少記憶體，跟 VM 大小無關。</dd></div>
     <div><dt>27 ms</dt><dd>改用 vsock 和背景整理之後，agent 每一步要等的時間。最早的做法要等 576 ms。</dd></div>
     <div><dt>約 140 ms</dt><dd>倒回任何一步所需的時間。其中載入 snapshot 本身只要 11–15 ms，其餘主要花在舊的 Firecracker 程序結束（約 40 ms），以及還原後的 guest 第一次回應（約 50 ms）。</dd></div>
-    <div><dt>10 / 10</dt><dd>讓 Claude Code（Sonnet）在沙盒裡跑 10 個日常任務，兩輪都全部通過。整個過程中 VM 被暫停的時間，只占 agent 總時間的 0.7%。</dd></div>
+    <div><dt>10 / 10</dt><dd>讓 Claude Code 在沙盒裡跑 10 個日常任務，Sonnet 跑了三輪、Haiku 跑了一輪，每一輪都全部通過。整個過程中 VM 被暫停的時間，約占 agent 總時間的 1%（0.7–1.5%）。</dd></div>
     <div><dt>0.5–0.8 s</dt><dd>少數重度步驟（主要是 apt 裝套件）的暫停時間，因為 guest 的 page cache 被下載的套件塞滿了。加上暫停前 flush 之後，中位數從 652 ms 降到 319 ms。</dd></div>
   </dl>
 
@@ -170,6 +170,19 @@ footer { border-top: 1px solid var(--rule); padding-top: 1.2rem; font-size: .88r
     <li><b>沒有任何一步是「乾淨」的。</b>在 VM 層級，連 <code>true</code> 都會弄髒 5–9 MB 記憶體，來自建立程序和 kernel 本身的活動。所以 Crab 那篇提出的「沒變就不存」，在程序層級可行，但不適用於整台 VM。</li>
     <li><b>倒回那題，agent 自己用了倒回。</b>它裝了 pip 和兩個套件、量完速度後，自己呼叫倒回回到安裝之前，再寫入答案。它也轉告使用者：下載套件這個對外的動作沒有被復原。這句提醒來自 stepback 的對外流量標記。</li>
   </ul>
+
+  <h3>Sonnet 和 Haiku 的差別</h3>
+  <p>在目前的設定下（vsock、背景整理、暫停前 flush），兩個模型各跑一次同樣的 10 題：</p>
+  <div class="table-wrap">
+    <table>
+      <thead><tr><th>模型</th><th>通過</th><th>花費</th><th>步數（每題）</th><th>倒回</th><th>暫停 p50 / p90</th><th>VM 被暫停的時間</th></tr></thead>
+      <tbody>
+        <tr><td>Sonnet</td><td class="n">10/10</td><td class="n">US$0.193</td><td class="n">17（1.7）</td><td class="n">1</td><td class="n">20 / 498 ms</td><td class="n">0.9%</td></tr>
+        <tr><td>Haiku</td><td class="n">10/10</td><td class="n">US$0.015</td><td class="n">27（2.7）</td><td class="n">1</td><td class="n">33 / 748 ms</td><td class="n">1.5%</td></tr>
+      </tbody>
+    </table>
+  </div>
+  <p>Haiku 的花費約是 Sonnet 的十三分之一，但它會把工作拆成比較多、比較小的指令。例如在倒回那題，Sonnet 一步就把套件裝完，Haiku 分成三步。重度步驟變多，暫停時間也跟著變多。不過拆得越細，能倒回的點就越多，這對使用者其實有好處。兩個模型都只在倒回那題自己用了倒回，其他題目都沒有用到。</p>
 
   <h2>有效的做法</h2>
   <div class="table-wrap">
@@ -242,7 +255,7 @@ footer { border-top: 1px solid var(--rule); padding-top: 1.2rem; font-size: .88r
     <li>對外的網路效果只會被標記，不會被復原。</li>
     <li>同一時間只能跑一台 VM。guest 裡的小程式會以 root 執行任何送來的指令，而且沒有驗證。</li>
     <li>Firecracker 的 incremental（diff）snapshot 在上游仍是 developer preview。</li>
-    <li>真實 agent 的測試只有 10 題、一個模型（Sonnet）、兩輪。</li>
+    <li>真實 agent 的測試只有 10 題、兩個模型，每種設定只跑一到兩輪。</li>
   </ul>
 
   <footer>

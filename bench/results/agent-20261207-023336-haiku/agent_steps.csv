@@ -1,0 +1,124 @@
+task,id,parent,exit_code,exec_ms,stopped_ms,snap_ms,dirty_mem_bytes,disk_changed_bytes,egress_bytes,materialize_ms,cmd
+wordcount,1,0,0,126.0386980175972,26.238867938518524,21.324877977371216,18862080,0,0,37.244174003601074,"mkdir -p /root/app && cat > /root/app/wc.py <<'EOF'
+import sys
+
+
+def count_words(path):
+    with open(path, encoding=""utf-8"", errors=""replace"") as f:
+        return len(f.read().split())
+
+
+def main():
+    if len(sys.argv) != 2:
+        print(f""usage: {sys.argv[0]} <file>"", file=sys.stderr)
+        return 2
+    try:
+        print(count_words(sys.argv[1]))
+    except OSError as e:
+        print(f""error: {e}"", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == ""__main__"":
+    sys.exit(main())
+EOF
+cd /root/app && printf 'hello world\n  foo\tbar\n\nbaz\n' > /tmp/t1.txt && : > /tmp/empty.txt && printf '   \n\t\n' > /tmp/ws.txt && printf 'one' > /tmp/one.txt && echo ""t1: $(python3 wc.py /tmp/t1.txt) (expect 5)"" && echo ""empty: $(python3 wc.py /tmp/empty.txt) (expect 0)"" && echo ""ws: $(python3 wc.py /tmp/ws.txt) (expect 0)"" && echo ""one: $(python3 wc.py /tmp/one.txt) (expect 1)"" && echo ""missing:"" ; python3 wc.py /tmp/nope.txt; echo ""exit=$?""; python3 wc.py; echo ""exit=$?"""
+wordcount,2,1,0,74.02242493629456,11.232159972190857,6.818201959133148,10362880,0,0,143.19778102636337,"cd /root/app && python3 -c ""import ast,sys; ast.parse(open('wc.py').read()); print('syntax ok')"""
+nginx,1,0,0,27382.91043305397,304.03113400936127,277.22316002845764,341827584,200728576,629546,230.4491520524025,"apt-get update -y && DEBIAN_FRONTEND=noninteractive apt-get install -y nginx && echo ""hello stepback"" > /var/www/html/index.html && sed -i 's/listen 80 default_server;/listen 8080 default_server;/; s/listen \[::\]:80 default_server;/listen [::]:8080 default_server;/' /etc/nginx/sites-enabled/default && nginx -t && (nginx -s stop 2>/dev/null; sleep 1; nginx) && sleep 1 && curl -s http://localhost:8080/"
+venv,1,0,1,124.33990603685379,31.453553020954132,26.60930496454239,23228416,0,0,45.728985011577606,"python3 -m venv /root/venv && /root/venv/bin/pip install -q requests==2.31.0 && /root/venv/bin/python -c ""import requests; print(requests.__version__)"" && which python3"
+venv,2,1,0,326.90180999040604,35.87374305725098,30.97076505422592,34111488,0,0,183.37579703330994,"/root/venv/bin/pip show requests | head -2; python3 -c ""import requests"" 2>&1 | tail -1"
+venv,3,2,0,30880.918312966824,943.380362033844,899.7947400212288,401731584,265228288,723204,944.2420499920845,"rm -rf /root/venv && apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq python3-venv >/dev/null && python3 -m venv /root/venv && /root/venv/bin/pip install -q requests==2.31.0 && /root/venv/bin/python -c ""import requests; print(requests.__version__)"" && /root/venv/bin/pip show requests | head -2 && (python3 -c ""import requests"" 2>&1 | tail -1 || true)"
+venv,4,3,0,174.18600702285767,134.99998301267624,90.77736395597458,31166464,0,0,304.40122896432877,"python3 -c ""import requests"" 2>&1 | tail -1; /root/venv/bin/python -c ""import sys; print(sys.prefix)"""
+sqlite,1,0,0,71.701730966568,18.714805006980896,13.500901997089386,19333120,245760,0,20.019436061382294,"which sqlite3 python3; rm -f /root/data.db; python3 -c ""
+import sqlite3
+c=sqlite3.connect('/root/data.db')
+c.execute('CREATE TABLE users(id INTEGER PRIMARY KEY, name TEXT)')
+c.executemany('INSERT INTO users(id,name) VALUES(?,?)', [(i,f'user{i}') for i in range(1,1001)])
+c.commit()
+print(c.execute('SELECT COUNT(*), MIN(name), MAX(name) FROM users').fetchone())
+print(c.execute('SELECT * FROM users WHERE id IN (1,500,1000)').fetchall())
+c.close()
+"""
+fixbug,2,1,0,121.04549300670624,35.06596398353577,30.32294201850891,20455424,0,0,153.99322998523712,cd /root/proj && ls -la && cat stats.py && echo ---- && ls -R && echo ---- && python3 -m unittest 2>&1 | tail -60
+fixbug,3,2,0,10.893023014068604,12.949773013591766,7.21477198600769,5382144,0,0,196.697596013546,cd /root/proj && cat test_stats.py
+fixbug,4,3,0,72.33125799894333,22.893408000469208,16.71309995651245,15241216,221184,0,231.76715499162674,"cd /root/proj && cat > stats.py <<'EOF'
+def mean(xs):
+    if not xs:
+        raise ValueError(""mean() of empty sequence"")
+    return sum(xs) / len(xs)
+
+def median(xs):
+    if not xs:
+        raise ValueError(""median() of empty sequence"")
+    xs = sorted(xs)
+    n = len(xs)
+    mid = n // 2
+    if n % 2:
+        return xs[mid]
+    return (xs[mid - 1] + xs[mid]) / 2
+EOF
+python3 -m unittest 2>&1 | tail -5"
+logs,2,1,0,14.743323922157288,15.185146033763885,9.975996017456055,9916416,0,0,125.74363398551941,head -n 5 /var/log/app.log; echo ---; wc -l /var/log/app.log
+logs,3,2,0,44.05495500564575,16.79283094406128,11.144607067108154,11534336,131072,0,188.01971101760864,"awk '{print $1}' /var/log/app.log | sort | uniq -c | sort -k1,1nr -k2,2 | head -n 3 | awk '{print $2}' > /root/top3.txt; cat /root/top3.txt; echo ---; awk '{print $1}' /var/log/app.log | sort | uniq -c | sort -nr | head -5"
+logs,4,3,0,10.883525967597961,10.051023006439209,5.527316987514496,5107712,0,0,201.46863901615143,cat /root/top3.txt
+cleanup,2,1,0,48.389133989810944,22.224275946617126,16.69734901189804,11223040,0,0,160.31420403718948,"cd /root/cache 2>/dev/null && pwd && echo ""--- all entries ---"" && find . -mindepth 1 -printf '%y %p\n' | sort && echo ""--- .keep files ---"" && find . -type f -name '*.keep' && echo ""--- disk usage ---"" && du -sh . && df -h /root/cache"
+cleanup,3,2,0,23.09269094467163,12.6268869638443,7.37559700012207,8048640,159744,0,208.89132899045944,"cd /root/cache && find . -type f ! -name '*.keep' -print -delete && echo ""--- remaining ---"" && find . -printf '%y %p\n' | sort && du -sh ."
+gcc,1,0,0,41127.28742003441,905.1558369398117,880.1615499854088,469012480,427438080,1012165,853.8350210189819,apt-get update -y && DEBIAN_FRONTEND=noninteractive apt-get install -y gcc libc6-dev && which gcc && gcc --version | head -1
+gcc,2,1,0,127.69700801372528,37.28419905900955,15.222669005393982,22331392,0,0,242.82638198137283,"cat > /root/hello.c <<'EOF'
+#include <stdio.h>
+
+int main(void) {
+    printf(""hi from c\n"");
+    return 0;
+}
+EOF
+cd /root && gcc -Wall -Wextra -o /root/hello hello.c && ./hello"
+cron-script,1,0,0,23.593352019786835,32.5473690032959,26.479330003261566,14233600,0,0,22.3872230052948,whoami; cat /etc/os-release | head -2; which cron crontab; ls /var/log | head -50
+cron-script,2,1,0,46672.01792895794,878.9437540173531,826.8577569723129,482045952,373362688,781621,600.3073550462723,"set -e
+export DEBIAN_FRONTEND=noninteractive
+apt-get update -qq
+apt-get install -y -qq cron >/dev/null
+cat > /usr/local/bin/diskreport.sh <<'EOF'
+#!/bin/bash
+# Append timestamp and used percentage of / to /var/log/diskreport.log
+ts=$(date '+%Y-%m-%d %H:%M:%S')
+used=$(df --output=pcent / | tail -1 | tr -d ' %')
+echo ""$ts used=${used}%"" >> /var/log/diskreport.log
+EOF
+chmod 755 /usr/local/bin/diskreport.sh
+/usr/local/bin/diskreport.sh
+cat /var/log/diskreport.log
+(crontab -l 2>/dev/null; echo '*/15 * * * * /usr/local/bin/diskreport.sh') | sort -u | crontab -
+crontab -l
+(service cron start || systemctl enable --now cron) 2>&1 | tail -2
+service cron status 2>&1 | head -3"
+cron-script,3,2,0,25.064341008663177,66.93188101053238,10.793478965759277,9437184,0,0,160.5851280093193,"crontab -l; echo ""---""; ls -l /usr/local/bin/diskreport.sh; cat /var/log/diskreport.log"
+cron-script,4,3,0,23.8052339553833,76.80169397592545,15.499953031539917,9461760,245760,0,252.61004000902176,"printf '*/15 * * * * /usr/local/bin/diskreport.sh\n' > /root/diskreport.cron
+crontab /root/diskreport.cron; echo ""install exit=$?""
+crontab -l; echo ""---""; crontab -l -u root 2>&1; ls -l /var/spool/cron/crontabs/ 2>&1"
+compare-and-rollback,2,1,0,23.620630025863647,12.998625993728638,8.268199980258942,9433088,15273984,0,139.84427601099014,ls -la /root/; ls -l /root/big.json; python3 --version; pip --version; pip list 2>/dev/null | wc -l; which ujson orjson; nproc
+compare-and-rollback,3,2,0,64091.77019804716,661.0797129273415,587.295018017292,480165888,781504512,1632388,797.4753929972649,"apt-get update -qq && apt-get install -y -qq python3-pip python3-venv >/dev/null 2>&1; python3 -m venv /tmp/bench && /tmp/bench/bin/pip install -q ujson orjson && /tmp/bench/bin/python -c ""import ujson,orjson;print(ujson.__version__, orjson.__version__)"""
+compare-and-rollback,4,3,0,8862.14366799593,375.96183800697327,295.98498702049255,423194624,10436608,0,2200.0469830036163,"cat > /tmp/bench.py <<'EOF'
+import timeit, ujson, orjson
+data = open('/root/big.json','rb').read()
+s = data.decode()
+def best(f):
+    return min(timeit.repeat(f, number=5, repeat=7))/5
+print(""ujson.loads(str): %.2f ms"" % (best(lambda: ujson.loads(s))*1000))
+print(""orjson.loads(bytes): %.2f ms"" % (best(lambda: orjson.loads(data))*1000))
+assert ujson.loads(s)==orjson.loads(data)
+EOF
+/tmp/bench/bin/python /tmp/bench.py"
+compare-and-rollback,5,4,0,30579.55632996559,277.41381299495697,200.8618490099907,277041152,352256,0,1133.6204769611359,"cat > /tmp/bench2.py <<'EOF'
+import timeit, ujson, orjson
+data = open('/root/big.json','rb').read()
+s = data.decode()
+def best(f):
+    return min(timeit.repeat(f, number=5, repeat=7))/5
+for name, f in [(""ujson bytes"", lambda: ujson.loads(data)), (""ujson str"", lambda: ujson.loads(s)),
+                (""orjson bytes"", lambda: orjson.loads(data)), (""orjson str"", lambda: orjson.loads(s))]:
+    print(""%-14s %.2f ms"" % (name, best(f)*1000))
+EOF
+/tmp/bench/bin/python /tmp/bench2.py; /tmp/bench/bin/python /tmp/bench2.py"
+compare-and-rollback,6,2,0,141.3975229859352,13.741829991340637,8.46653801202774,10964992,0,0,200.10537695884705,"echo ujson > /root/answer.txt; cat /root/answer.txt; which pip pip3; ls /tmp/bench /tmp/bench.py /tmp/bench2.py 2>&1; python3 -c ""import ujson"" 2>&1 | tail -1; ls -la /root"

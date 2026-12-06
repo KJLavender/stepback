@@ -79,7 +79,7 @@ python3 bench/run_bench.py all             # scenarios, memsweep, growth, epochs
 python bench/agent_run.py                  # real agent on 10 tasks (Windows side, needs `claude`)
 ```
 
-`agent_run.py` uses Sonnet by default; set `STEPBACK_AGENT_MODEL=haiku` to try another model.
+`agent_run.py` uses Sonnet by default; set `STEPBACK_AGENT_MODEL=haiku` to try another model. If it stops at a Claude usage limit, run the remaining task names again with `STEPBACK_AGENT_OUT=<that run's folder>` to add them to the same run.
 
 Results are written to `bench/results/<timestamp>/`.
 
@@ -125,6 +125,14 @@ Everything in this section and in "Making heavy steps cheaper" was measured with
 - No step had zero dirty memory. 5 of the 16 steps (31%) sent traffic out of the VM.
 - Over the whole run, the guest was paused for 1.3% of the agent's wall time. Building memory files and flushing after resume took another 3.2%. That work currently delays the tool reply, but it could run in the background.
 - With the pre-pause flush (now the default), a second run of the same 10 tasks also passed 10/10, cost US$0.11 and took 17 steps. The heavy steps dirtied about the same amount of memory as before, but their pauses dropped from 504–785 ms to 209–402 ms (median 652 → 319 ms). p90 went from 672 to 330 ms, and the guest was paused for 0.7% of the wall time instead of 1.3% (`bench/results/agent-20261129-031505-sonnet/`). In that run the network counter was broken (the nftables chain was named `fwd`, which is an nft keyword), so every step shows egress as unknown. This is fixed, and `tests/mcp_e2e.py` now checks it.
+- **Sonnet vs Haiku** on the current setup (vsock, background follow-up, pre-pause flush), same 10 tasks:
+
+  | model | passed | cost | steps (per task) | rollbacks | pause p50 / p90 | guest paused |
+  |---|---|---|---|---|---|---|
+  | Sonnet | 10/10 | US$0.193 | 17 (1.7) | 1 | 20 / 498 ms | 0.9% of wall time |
+  | Haiku | 10/10 | US$0.015 | 27 (2.7) | 1 | 33 / 748 ms | 1.5% of wall time |
+
+  Haiku split the work into more, smaller commands. In the rollback task, for example, it installed packages in three steps where Sonnet used one, so Haiku had more heavy steps and more pause time overall. Both models used the rollback tool on their own in the rollback task and nowhere else. The Sonnet run stopped at a usage limit after 8 tasks; the last 2 ran after the limit reset (`bench/results/agent-20261207-024025-sonnet/`, `bench/results/agent-20261207-023336-haiku/`; `python bench/agent_compare.py <dir> <dir>` prints the comparison).
 - In the rollback task, the agent installed pip and both packages and timed them. It then called `sandbox_goto` to return to the state before the install, wrote `answer.txt`, and told the user that the package downloads themselves could not be undone.
 
 **Storage**: 100 small steps (append a line, rewrite a 4 KB file) used about 9.4 MB each. Total use after 100 steps was 1.46 GB, including the 512 MB full memory image of step 0.

@@ -21,8 +21,10 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SB = f"/mnt/{ROOT[0].lower()}/" + ROOT[3:].replace("\\", "/") + "/sb" if ROOT[1] == ":" else os.path.join(ROOT, "sb")
 MODEL = os.environ.get("STEPBACK_AGENT_MODEL", "sonnet")
 CACHE_CAP = int(os.environ.get("STEPBACK_CACHE_CAP_MB", "0"))  # forwarded into WSL for the MCP server
-OUT = os.path.join(ROOT, "bench", "results", "agent-" + time.strftime("%Y%m%d-%H%M%S") + "-" + MODEL
-                   + (f"-cap{CACHE_CAP}" if CACHE_CAP else ""))
+# STEPBACK_AGENT_OUT=<existing dir> adds tasks to an earlier run (e.g. after a usage-limit stop)
+OUT = os.environ.get("STEPBACK_AGENT_OUT") or os.path.join(
+    ROOT, "bench", "results", "agent-" + time.strftime("%Y%m%d-%H%M%S") + "-" + MODEL
+    + (f"-cap{CACHE_CAP}" if CACHE_CAP else ""))
 
 SYSTEM = (
     "You operate a Linux sandbox (Ubuntu 24.04 microVM, you are root, internet works) only through the "
@@ -259,6 +261,12 @@ def main():
         runs.append(r)
         with open(os.path.join(OUT, f"{n}.json"), "w", encoding="utf-8") as f:
             json.dump(r, f, indent=1)
+    # summarize every task saved in OUT, including ones from an earlier invocation
+    runs = []
+    for f in sorted(os.listdir(OUT)):
+        if f.endswith(".json"):
+            with open(os.path.join(OUT, f), encoding="utf-8") as fh:
+                runs.append(json.load(fh))
     rows, steps = summarize(runs)
     write_csv(os.path.join(OUT, "tasks.csv"), rows)
     write_csv(os.path.join(OUT, "agent_steps.csv"), steps,

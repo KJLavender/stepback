@@ -1,0 +1,80 @@
+task,id,parent,exit_code,exec_ms,stopped_ms,snap_ms,dirty_mem_bytes,disk_changed_bytes,egress_bytes,materialize_ms,cmd
+cleanup,2,1,0,27.566210985183716,17.650484025478363,11.210443019866943,11251712,0,0,153.28405493497849,cd /root/cache && find . -type f ! -name '*.keep' -print -delete | wc -l; find . -type f | head
+compare-and-rollback,2,1,1,39.05793398618698,15.015464961528778,9.839343011379242,14589952,135168,0,132.27071797847748,which pip pip3 python3; python3 --version; ls -la /root/big.json; python3 -m pip --version
+compare-and-rollback,3,2,0,57949.895724892616,328.163979947567,266.5622850060463,495706112,798355456,1510423,509.7673840522766,"apt-get update -qq >/dev/null 2>&1; apt-get install -y -qq python3-pip >/dev/null 2>&1; pip install --break-system-packages -q ujson orjson 2>&1 | tail -2
+python3 - <<'E'
+import time,ujson,orjson
+d=open('/root/big.json','rb').read()
+s=d.decode()
+for n,f,x in(('ujson',ujson.loads,s),('orjson',orjson.loads,d)):
+    b=1e9
+    for _ in range(5):
+        t=time.perf_counter();f(x);b=min(b,time.perf_counter()-t)
+    print(n,b)
+E"
+compare-and-rollback,4,2,0,150.46803498268127,13.800893902778625,8.894487977027893,12226560,15142912,0,202.91414600610733,echo ujson > /root/answer.txt; cat /root/answer.txt; python3 -m pip --version 2>&1 | head -1
+cron-script,1,0,0,51225.564517080784,578.604719042778,513.9339770078659,484835328,375242752,780380,1437.3799909353256,"cat > /usr/local/bin/diskreport.sh <<'EOF'
+#!/bin/bash
+echo ""$(date '+%Y-%m-%d %H:%M:%S') $(df --output=pcent / | tail -1 | tr -d ' ')"" >> /var/log/diskreport.log
+EOF
+chmod +x /usr/local/bin/diskreport.sh
+/usr/local/bin/diskreport.sh; cat /var/log/diskreport.log
+which crontab || (apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq cron)
+(crontab -l 2>/dev/null | grep -v diskreport.sh; echo ""*/15 * * * * /usr/local/bin/diskreport.sh"") | crontab -
+crontab -l
+(service cron start || true) 2>&1 | tail -1"
+cron-script,2,1,0,317.15990793704987,101.5724549293518,16.885545909404755,14237696,0,0,197.06852000951767,cat /var/log/diskreport.log; ls -l /usr/local/bin/diskreport.sh; crontab -l; pgrep cron || (cron; sleep 1; pgrep cron)
+fixbug,2,1,0,123.14489901065826,25.77498996257782,20.21085298061371,20316160,0,0,171.70162898302078,cd /root/proj && cat stats.py && python3 -m unittest 2>&1 | tail -30
+fixbug,3,2,0,31.43450802564621,15.813630998134613,9.336094975471497,6705152,200704,0,207.11427396535873,"cd /root/proj && cat test_stats.py | sed -n 10,20p"
+fixbug,4,3,0,123.9262570142746,19.42810297012329,12.74784505367279,15089664,8192,0,258.6809149980545,"cd /root/proj && cat > stats.py <<'E'
+def mean(xs):
+    if not xs:
+        raise ValueError(""empty"")
+    return sum(xs) / len(xs)
+
+def median(xs):
+    xs = sorted(xs)
+    n = len(xs)
+    if n == 0:
+        raise ValueError(""empty"")
+    if n % 2:
+        return xs[n // 2]
+    return (xs[n // 2 - 1] + xs[n // 2]) / 2
+E
+python3 -m unittest 2>&1 | tail -3"
+gcc,1,0,127,71.91284501552582,19.015299022197723,14.146468997001648,18886656,0,0,18.04033499956131,"apt-get install -y gcc >/dev/null 2>&1; printf '#include <stdio.h>\nint main(void){puts(""hi from c"");return 0;}\n' > /root/hello.c && gcc /root/hello.c -o /root/hello && /root/hello"
+gcc,2,1,0,36027.66254401207,481.78795993328094,461.69317203760147,472842240,423440384,1013431,749.6896079778671,apt-get update >/dev/null 2>&1; apt-get install -y gcc >/dev/null 2>&1; gcc /root/hello.c -o /root/hello && /root/hello
+logs,2,1,0,41.943583965301514,19.77979701757431,13.143136978149414,13303808,163840,0,167.4918110370636,awk '{print $1}' /var/log/app.log | sort | uniq -c | sort -rn | head -3 | tee /dev/stderr | awk '{print $2}' > /root/top3.txt; cat /root/top3.txt
+logs,3,2,0,39.83585500717163,16.096180975437164,9.094035983085632,9994240,0,0,225.8517450094223,cat -A /root/top3.txt; awk '{print $1}' /var/log/app.log | sort | uniq -c | sort -rn | head -4
+nginx,1,0,0,26588.425791978836,522.409951031208,427.6120330095291,341434368,198291456,513223,301.88075202703476,"apt-get update -qq && apt-get install -y -qq nginx >/dev/null 2>&1; mkdir -p /var/www/stepback && echo '<html><body>hello stepback</body></html>' > /var/www/stepback/index.html
+cat > /etc/nginx/conf.d/stepback.conf <<'E'
+server {
+    listen 8080;
+    root /var/www/stepback;
+    index index.html;
+}
+E
+nginx -t && (nginx 2>/dev/null || nginx -s reload); sleep 1; curl -s localhost:8080/"
+sqlite,1,0,0,71.04167902469635,16.34027796983719,12.094693005084991,15458304,262144,0,16.093650937080383,"python3 -c ""
+import sqlite3
+c=sqlite3.connect('/root/data.db')
+c.execute('CREATE TABLE users(id INTEGER PRIMARY KEY, name TEXT)')
+c.executemany('INSERT INTO users(name) VALUES(?)',[(f'user{i}',) for i in range(1,1001)])
+c.commit()
+print(c.execute('select count(*),min(id),max(id) from users').fetchone())
+"""
+venv,1,0,0,39559.57878899574,355.1822239756584,306.8868269920349,391385088,270196736,698977,437.26836001873016,"python3 -m venv /root/venv 2>&1 || (apt-get update -qq && apt-get install -y -qq python3-venv && python3 -m venv /root/venv); /root/venv/bin/pip install requests==2.31.0 2>&1 | tail -2; /root/venv/bin/python -c ""import requests;print(requests.__version__)"""
+wordcount,1,0,0,73.57525300979614,42.35473197698593,36.7110550403595,15273984,98304,0,47.19922196865082,"mkdir -p /root/app && cd /root/app && cat > wc.py <<'EOF'
+import sys
+
+def count_words(path):
+    with open(path, encoding=""utf-8"", errors=""replace"") as f:
+        return len(f.read().split())
+
+if __name__ == ""__main__"":
+    if len(sys.argv) != 2:
+        sys.exit(""usage: wc.py FILE"")
+    print(count_words(sys.argv[1]))
+EOF
+printf 'hello  world\nfoo\tbar baz\n' > /tmp/t.txt
+python3 wc.py /tmp/t.txt; : > /tmp/e.txt; python3 wc.py /tmp/e.txt; wc -w /tmp/t.txt"

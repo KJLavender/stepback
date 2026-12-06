@@ -79,7 +79,7 @@ python3 bench/run_bench.py all             # scenarios、memsweep、growth、epo
 python bench/agent_run.py                  # 讓真的 agent 跑 10 題（在 Windows 端執行，需要 `claude`）
 ```
 
-`agent_run.py` 預設用 Sonnet，設定 `STEPBACK_AGENT_MODEL=haiku` 可以換模型。
+`agent_run.py` 預設用 Sonnet，設定 `STEPBACK_AGENT_MODEL=haiku` 可以換模型。如果它因為 Claude 用量上限停下來，可以設定 `STEPBACK_AGENT_OUT=<那一輪的資料夾>`，再把剩下的題目名稱傳進去重跑，結果會併進同一輪。
 
 結果會寫到 `bench/results/<時間>/`。
 
@@ -125,6 +125,14 @@ python bench/agent_run.py                  # 讓真的 agent 跑 10 題（在 Wi
 - 沒有任何一步的 dirty 記憶體是 0。16 步裡有 5 步（31%）連過外網。
 - 整體來看，guest 被暫停的時間占 agent 總時間 1.3%。恢復執行後組記憶體檔和 flush 又占 3.2%，這部分目前會讓 tool 晚一點回覆，之後可以改成背景執行。
 - 加上暫停前 flush（現在是預設）之後，同樣 10 題再跑一次，也是 10 題全過，花 0.11 美元，走了 17 步。重度步驟弄髒的記憶體跟上次差不多，但暫停從 504～785 ms 降到 209～402 ms（中位數 652 → 319 ms）。p90 從 672 ms 降到 330 ms，guest 被暫停的時間占比從 1.3% 降到 0.7%（`bench/results/agent-20261129-031505-sonnet/`）。這一輪的連外計數器是壞的（nftables 的 chain 取名叫 `fwd`，剛好是 nft 的保留字），所以每一步的連外流量都顯示為未知。這已經修好了，`tests/mcp_e2e.py` 現在也會檢查。
+- **Sonnet 和 Haiku 的比較**：在目前的設定下（vsock、背景整理、暫停前 flush）跑同樣 10 題：
+
+  | 模型 | 通過 | 花費 | 步數（每題） | 倒回 | 暫停 p50 / p90 | guest 被暫停的時間 |
+  |---|---|---|---|---|---|---|
+  | Sonnet | 10/10 | 0.193 美元 | 17（1.7） | 1 | 20 / 498 ms | 占 0.9% |
+  | Haiku | 10/10 | 0.015 美元 | 27（2.7） | 1 | 33 / 748 ms | 占 1.5% |
+
+  Haiku 會把工作拆成比較多、比較小的指令。例如在倒回那題，Sonnet 一步就把套件裝完，Haiku 分成三步，所以 Haiku 的重度步驟比較多，暫停時間也比較多。兩個模型都只在倒回那題自己用了倒回。Sonnet 那輪跑到第 8 題時碰到用量上限，剩下 2 題是等額度重置後補跑的（`bench/results/agent-20261207-024025-sonnet/`、`bench/results/agent-20261207-023336-haiku/`；用 `python bench/agent_compare.py <資料夾> <資料夾>` 可以印出比較）。
 - 在要求恢復原狀的那一題，agent 裝了 pip 和兩個套件並量了速度，接著呼叫 `sandbox_goto` 回到安裝之前的狀態，再寫入 `answer.txt`。它也轉告使用者：下載套件這個對外動作本身沒辦法復原。
 
 **儲存空間**：100 個小步驟（加一行字、改寫一個 4 KB 檔案），每步約 9.4 MB。100 步後總共 1.46 GB，其中包含 step 0 那份 512 MB 的完整記憶體。
