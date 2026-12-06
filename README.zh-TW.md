@@ -180,6 +180,8 @@ agent 每一步實際要等什麼？要等指令的往返時間，再加上 chec
 
 原始資料：`bench/results/20261201-024128`。
 
+**更快的倒回。** 以前每次倒回都會把 host 的網路設定（`ip`、`iptables`、`nft`）重跑一遍，大約花 37 ms。現在如果 tap 網卡已經是開的就跳過，改在背景重新檢查。用 vsock 時，倒回一次現在約 140 ms（`bench/results/20261207-023133`）。8 次倒回的中位數拆開來看：關掉舊的 Firecracker 程序 41 ms、複製磁碟 4 ms、啟動 Firecracker 7 ms、載入 snapshot 15 ms、等 guest 小程式回應 50～70 ms。guest 通常第一次連線就會回應，只是那一次本身就要約 45 ms。我們推測這是剛恢復的 guest 要一頁一頁從 snapshot 檔把記憶體載進來，也就是 REAP、FaaSnap 處理的問題，但還沒有驗證。
+
 ## 學到的事
 
 1. **暫停時間取決於這一步改了多少記憶體，跟 VM 有多大無關。** 小指令讓 guest 停 13～15 ms，guest 是 256 MB 或 2 GB 都一樣。
@@ -187,7 +189,7 @@ agent 每一步實際要等什麼？要等指令的往返時間，再加上 chec
 3. **磁碟變動會晚到。** guest 會把寫入先放在 page cache，所以某一步的磁碟變動常常幾步之後才出現，或要等到 `sync`。這不影響一致性，因為 page cache 在記憶體 snapshot 裡。只是除非 guest 有 flush，不然每步的磁碟數字會失真。
 4. **epoch 可以把暫停從指令結束時移開。** 間隔設 100～200 ms 時，重度指令結束後的暫停從約 540 ms 降到約 11 ms，最長的單次暫停也降到約 90～120 ms。代價是暫停總和變多、指令變慢，因為同一頁被重複寫的話會被重複複製。這就是 epoch 長度的經典取捨。
 5. **兩個儲存上的坑。** 第一，Firecracker 建 snapshot 時一定會對磁碟檔做 fsync。XFS 放在 loop 裝置上時，這個 fsync 會把整個映像檔的髒頁全部寫出去，所以暫停時間從 9 ms 一路長到 180 ms，直到改成每步之後主動 flush 才解決。第二，XFS 預設會替每個分散的 4 KB 寫入預留 128 KB 的寫時複製空間，讓每步佔掉約 46 MB 而不是 9 MB，直到把 `cowextsize` 設成 4 KB 才正常。
-6. **還原時間原本大部分花在重新連線。** 載入 snapshot 只要 11～15 ms。用 SSH 時，剩下約 400 ms 是重開 Firecracker 和等 SSH。改用 vsock 後，倒回約 175～210 ms，主要花在關掉舊的 Firecracker 程序、啟動新的。
+6. **還原時間原本大部分花在重新連線。** 載入 snapshot 只要 11～15 ms。用 SSH 時，剩下約 400 ms 是重開 Firecracker 和等 SSH。改用 vsock、也不再重跑網路設定之後，倒回約 140 ms，大部分花在舊的 Firecracker 程序結束（約 40 ms），以及還原後的 guest 第一次回應（約 50 ms）。
 7. **真的 agent 走的步數少、每步很大。** Sonnet 常常一個指令就把安裝、設定、測試全部做完。每個指令只存一次的話，沒辦法倒回到這種大步驟的中間。
 8. **重度步驟大多是 guest 的 page cache，再加上磁碟的 fsync。** 事後才丟掉快取沒有用，因為 Firecracker 還是會把所有 dirty 過的頁面存下來。用 guest 的 cgroup 限制 page cache，能讓 dirty 量保持在小範圍；在暫停前先由 host flush，能把磁碟 fsync 移出暫停。兩者一起用，寫入 300 MB 的暫停從 685 ms 降到 55 ms，apt 安裝從 585 ms 降到 261 ms。
 9. **遺失一張 diff，會讓某一步在沒有任何警告的情況下壞掉。** 每拍一次 diff snapshot，Firecracker 就會清空 dirty bitmap。有一次測試中，指令在拍了幾張 epoch diff 之後失敗，這些 diff 沒有被套用到任何一步。結果下一步的記憶體變成新舊頁面混在一起，還原後 guest kernel 在 vsock 驅動裡 panic，而 host 這邊完全沒有察覺。現在還沒套用的 diff 會記在 session 狀態裡，下一次 checkpoint 一定要全部套用，即使指令失敗也一樣。`tests/vm_e2e.py` 涵蓋這個情況；我們刻意把舊行為放回去時，這個測試確實失敗了。

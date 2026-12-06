@@ -1,0 +1,4 @@
+config,exec_ms,checkpoint_ms,agent_wait_ms,stopped_ms,dirty_mib,restore_ms,restore_ready_ms
+ssh-sync,152.8,406.5,561.2,13.6,9.18,440.0,365.3
+vsock-sync,10.4,352.9,365.5,11.9,4.94,149.9,79.5
+vsock-async,10.4,15.2,26.1,11.0,4.91,139.1,69.6

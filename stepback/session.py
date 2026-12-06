@@ -233,8 +233,21 @@ class Session:
                 subprocess.run(["iptables", "-P", "FORWARD", "ACCEPT"], capture_output=True)
         except OSError:
             pass
-        # Counting rule for bytes the guest sends to the outside world (SSH to the
-        # host is not forwarded). It lives in its own nftables table, because tools
+        self._ensure_egress_table()
+
+    def _net_ready(self):
+        """True if the tap is up and forwarding is on; then goto can skip _setup_tap (~35 ms of ip/iptables/nft)."""
+        try:
+            with open(f"/sys/class/net/{TAP}/flags") as f:
+                up = int(f.read(), 16) & 0x1
+            with open("/proc/sys/net/ipv4/ip_forward") as f:
+                return bool(up) and f.read().strip() == "1"
+        except (OSError, ValueError):
+            return False
+
+    def _ensure_egress_table(self):
+        # Counting rule for bytes the guest sends to the outside world (traffic to
+        # the host is not forwarded). It lives in its own nftables table, because tools
         # such as kube-router rewrite the iptables FORWARD chain and reset counters.
         if subprocess.run(["nft", "list", "table", "ip", "stepback"], capture_output=True).returncode != 0:
             subprocess.run(["nft", "-f", "-"], capture_output=True, text=True, input=(
@@ -245,7 +258,7 @@ class Session:
                 "  }\n"
                 "}\n"))
 
-    def egress_bytes(self):
+    def egress_bytes(self, _retry=True):
         """Total bytes forwarded from the guest to non-host destinations, or -1 if unknown."""
         r = subprocess.run(["nft", "-j", "list", "chain", "ip", "stepback", "sbfwd"], capture_output=True, text=True)
         try:
@@ -255,6 +268,9 @@ class Session:
                         return int(expr["counter"]["bytes"])
         except (ValueError, KeyError):
             pass
+        if _retry:  # table missing (e.g. host rebooted since start): create it, read again
+            self._ensure_egress_table()
+            return self.egress_bytes(_retry=False)
         return -1
 
     def _other_running(self):
@@ -615,7 +631,11 @@ class Session:
         t1 = now_ms()
         reflink(os.path.join(d, "disk.ext4"), self.live_disk)
         t2 = now_ms()
-        self._setup_tap()
+        if self._net_ready():
+            # still re-check NAT and the counter table, just not on the rollback's critical path
+            threading.Thread(target=self._setup_tap, daemon=True).start()
+        else:
+            self._setup_tap()
         self._spawn_fc()
         t3 = now_ms()
         self.api.snapshot_load(os.path.join(d, "vmstate"), os.path.join(d, "mem"), resume=True)

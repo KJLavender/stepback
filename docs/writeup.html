@@ -127,7 +127,7 @@ footer { border-top: 1px solid var(--rule); padding-top: 1.2rem; font-size: .88r
   <dl class="keys">
     <div><dt>11–15 ms</dt><dd>一個小指令讓 VM 暫停的時間。guest 從 256 MB 加到 2 GB，數字幾乎不變，因為成本取決於這一步寫了多少記憶體，跟 VM 大小無關。</dd></div>
     <div><dt>27 ms</dt><dd>改用 vsock 和背景整理之後，agent 每一步要等的時間。最早的做法要等 576 ms。</dd></div>
-    <div><dt>175–210 ms</dt><dd>倒回任何一步所需的時間。其中載入 snapshot 本身只要 11–15 ms，其餘大多花在關掉舊的 Firecracker 程序、啟動新的。</dd></div>
+    <div><dt>約 140 ms</dt><dd>倒回任何一步所需的時間。其中載入 snapshot 本身只要 11–15 ms，其餘主要花在舊的 Firecracker 程序結束（約 40 ms），以及還原後的 guest 第一次回應（約 50 ms）。</dd></div>
     <div><dt>10 / 10</dt><dd>讓 Claude Code（Sonnet）在沙盒裡跑 10 個日常任務，兩輪都全部通過。整個過程中 VM 被暫停的時間，只占 agent 總時間的 0.7%。</dd></div>
     <div><dt>0.5–0.8 s</dt><dd>少數重度步驟（主要是 apt 裝套件）的暫停時間，因為 guest 的 page cache 被下載的套件塞滿了。加上暫停前 flush 之後，中位數從 652 ms 降到 319 ms。</dd></div>
   </dl>
@@ -180,6 +180,7 @@ footer { border-top: 1px solid var(--rule); padding-top: 1.2rem; font-size: .88r
         <tr><td>暫停前先從 host flush 磁碟檔</td><td>把 Firecracker 暫停期間的 fsync 移到暫停之外</td><td class="n">重度步驟 652 → 319 ms</td></tr>
         <tr><td>vsock 取代 SSH</td><td>指令往返、倒回時等 guest 就緒的時間</td><td class="n">150 → 10 ms<br>倒回 454 → ~190 ms</td></tr>
         <tr><td>背景整理</td><td>agent 不用等組記憶體檔和 flush</td><td class="n">399 → 27 ms</td></tr>
+        <tr><td>倒回時跳過已經設好的網路設定</td><td>倒回時間</td><td class="n">169 → 136 ms</td></tr>
         <tr><td>步驟內 epoch（每 100 ms 先存一部分）</td><td>指令結束時的暫停</td><td class="n">538 → 11 ms</td></tr>
         <tr><td>XFS <code>cowextsize</code> 設成 4 KB</td><td>每一步佔用的空間</td><td class="n">46 → 9 MB／步</td></tr>
       </tbody>
